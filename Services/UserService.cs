@@ -26,8 +26,6 @@ namespace ShoppingListServer.Services
         private readonly AppSettings _appSettings;
         private readonly AppDb _db;
         private readonly IUserHub _userHub;
-        private readonly IObjectStorage _objectStorage;
-        private readonly ObjectStorageSettings _objectStorageSettings;
         private readonly IAuthenticationService _authenticationService;
         private readonly IEMailVerificationService _emailVerificationService;
 
@@ -35,15 +33,12 @@ namespace ShoppingListServer.Services
             IOptions<AppSettings> appSettings,
             AppDb db,
             IUserHub userHub,
-            IObjectStorage objectStorage,
             IAuthenticationService authenticationService,
             IEMailVerificationService emailVerificationService)
         {
             _appSettings = appSettings.Value;
             _db = db;
             _userHub = userHub;
-            _objectStorage = objectStorage;
-            _objectStorageSettings = appSettings.Value.ObjectStorage ?? new ObjectStorageSettings();
             _authenticationService = authenticationService;
             _emailVerificationService = emailVerificationService;
         }
@@ -349,20 +344,16 @@ namespace ShoppingListServer.Services
             currentUser.ShoppingListPermissions.Clear();
             currentUser.UserContactsThis.Clear();
             currentUser.UserContactsOthers.Clear();
+            // Remove the transformation metadata explicitly. The byte row is a
+            // required dependent with ON DELETE CASCADE and is removed with the user.
+            var profilePictureInfo = currentUser.ProfilePictureInfo;
             currentUser.ProfilePictureInfo = null;
+            if (profilePictureInfo != null)
+            {
+                _db.Set<ImageInfo>().Remove(profilePictureInfo);
+            }
             _db.Users.Remove(currentUser);
-            _db.SaveChanges();
-
-            // The database row is the source of truth; a failure to remove the bytes leaves an
-            // orphaned object but must not turn a completed account deletion into an error.
-            try
-            {
-                await _objectStorage.DeleteAsync(ProfilePictureKey(currentUserId));
-            }
-            catch (Exception exception)
-            {
-                Console.Error.WriteLine($"Could not delete the profile picture of user {currentUserId}: {exception.Message}");
-            }
+            await _db.SaveChangesAsync();
             return true;
         }
 
@@ -634,23 +625,40 @@ namespace ShoppingListServer.Services
 
             User user = FindUser(currentUserId, null);
 
-            // Store the bytes first. Only record the metadata once the upload succeeded, so a failed
-            // upload can never leave a ProfilePictureInfo that points at a missing object.
             string contentType = string.IsNullOrWhiteSpace(picture.ContentType) ? "image/jpeg" : picture.ContentType;
-            using (Stream stream = picture.OpenReadStream())
+            using (var stream = picture.OpenReadStream())
+            using (var buffer = new MemoryStream())
             {
-                await _objectStorage.PutAsync(ProfilePictureKey(currentUserId), stream, contentType);
+                await stream.CopyToAsync(buffer);
+
+                if (user.ProfilePictureData == null)
+                {
+                    user.ProfilePictureData = new ProfilePictureData { UserId = currentUserId };
+                }
+
+                user.ProfilePictureData.Data = buffer.ToArray();
+                user.ProfilePictureData.ContentType = contentType;
+            }
+
+            if (user.ProfilePictureInfo == null)
+            {
+                user.ProfilePictureInfo = new ImageInfo();
             }
 
             if (info != null)
             {
-                if (user.ProfilePictureInfo == null)
-                {
-                    user.ProfilePictureInfo = new ImageInfo();
-                }
                 user.ProfilePictureInfo.ApplyChanges(info);
-                _db.SaveChanges();
             }
+
+            // Older clients may upload only the file, and some clients omit the
+            // timestamps. Stamp them so `profile_picture_lastchange` never
+            // reports a year-1 change for a freshly uploaded picture.
+            if (user.ProfilePictureInfo.LastChangeImageFileTime == default)
+                user.ProfilePictureInfo.LastChangeImageFileTime = DateTime.UtcNow;
+            if (user.ProfilePictureInfo.LastChangeTransformationTime == default)
+                user.ProfilePictureInfo.LastChangeTransformationTime = DateTime.UtcNow;
+
+            await _db.SaveChangesAsync();
             return true;
         }
 
@@ -674,20 +682,21 @@ namespace ShoppingListServer.Services
         {
             User user = FindUser(currentUserId, null);
 
-            // Remove database entry.
-            bool hadPicture = user.ProfilePictureInfo != null;
-            user.ProfilePictureInfo = null;
-            _db.SaveChanges();
+            var profilePictureInfo = user.ProfilePictureInfo;
+            bool hadPicture = profilePictureInfo != null;
+            var pictureData = _db.ProfilePictureData.Find(currentUserId);
+            if (pictureData != null)
+            {
+                _db.ProfilePictureData.Remove(pictureData);
+                hadPicture = true;
+            }
 
-            // Remove the stored bytes. Deleting a missing key is not an error.
-            try
+            user.ProfilePictureInfo = null;
+            if (profilePictureInfo != null)
             {
-                await _objectStorage.DeleteAsync(ProfilePictureKey(currentUserId));
+                _db.Set<ImageInfo>().Remove(profilePictureInfo);
             }
-            catch (Exception exception)
-            {
-                Console.Error.WriteLine($"Could not delete the profile picture of user {currentUserId}: {exception.Message}");
-            }
+            await _db.SaveChangesAsync();
 
             return hadPicture;
         }
@@ -724,8 +733,8 @@ namespace ShoppingListServer.Services
 
         public ImageInfo GetProfilePictureInfo(string currentUserId)
         {
-            User user = FindUser(currentUserId, null);
-            if (user.ProfilePictureInfo != null)
+            User user = FindUser(currentUserId, null, throwException: false);
+            if (user?.ProfilePictureInfo != null)
             {
                 // Return a plain copy: the EF lazy-loading proxy exposes an extra `lazyLoader`
                 // member, which has no business being on the wire.
@@ -735,22 +744,18 @@ namespace ShoppingListServer.Services
                     Id = info.Id
                 };
             }
-            throw new Exception(StatusMessages.NoProfilePictureFound);
+            return null;
         }
 
         /// <summary>
-        /// Returns a short-lived pre-signed URL for the given user's profile picture.
-        /// The caller (the controller) is responsible for the association/permission check; the URL
-        /// itself is bearer-less, which is why it must stay short-lived.
+        /// Returns the stored profile picture for the given user, or null when the
+        /// user does not exist or has no picture. The caller (the controller) is
+        /// responsible for the association/permission check and the 404 response.
         /// </summary>
-        public Task<string> GetProfilePictureUrl(string userId)
+        public ProfilePictureData GetProfilePictureData(string userId)
         {
-            User user = FindUser(userId, null);
-            if (user.ProfilePictureInfo == null)
-                throw new Exception(StatusMessages.NoProfilePictureFound);
-
-            TimeSpan lifetime = TimeSpan.FromSeconds(Math.Max(30, _objectStorageSettings.PresignExpirySeconds));
-            return Task.FromResult(_objectStorage.CreatePresignedGetUrl(ProfilePictureKey(userId), lifetime));
+            User user = FindUser(userId, null, throwException: false);
+            return user?.ProfilePictureData;
         }
 
         /// <summary>
@@ -792,13 +797,5 @@ namespace ShoppingListServer.Services
             return times.ToList();
         }
 
-        /// <summary>
-        /// Object-storage key of a user's profile picture. Derived from the user id, so no key has to
-        /// be stored in the database.
-        /// </summary>
-        public static string ProfilePictureKey(string userId)
-        {
-            return "profile-pictures/" + userId + ".jpg";
-        }
     }
 }

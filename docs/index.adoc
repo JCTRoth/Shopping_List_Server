@@ -18,13 +18,10 @@ The Shopping List Server documentation is organized across the following files:
 | Comprehensive reference for every JSON request/response exchanged by the REST API and SignalR real-time messages. Includes examples for all endpoints.
 
 | link:database-integration.adoc[Database Integration]
-| Database architecture, entity models, hybrid storage pattern, service layer patterns, migration history, and MySQL schema.
+| PostgreSQL and SQLite providers, entity models, PostgreSQL profile-picture storage, and migration history.
 
 | link:deployment.adoc[Deployment Guide]
-| Docker and Kubernetes deployment instructions, architecture diagrams, and operational runbooks.
-
-| link:../auth/README.adoc[Auth Folder]
-| Configuration of secrets, certificates, and authentication keys required for the server.
+| Docker and Kubernetes deployment instructions, architecture, and operational guidance.
 |===
 
 == Quick Navigation
@@ -39,9 +36,10 @@ The Shopping List Server documentation is organized across the following files:
 * **Permission system** → link:api-json-exchange.adoc#permission-types[Permission Types]
 * **SignalR real-time events** → link:api-json-exchange.adoc#_signalr_real_time_messages[SignalR Messages]
 * **Database entities** → link:database-integration.adoc#entity-models[Entity Models]
-* **Storage model (PostgreSQL + object storage)** → link:database-integration.adoc#storage-model[Storage Model]
+* **Storage model (PostgreSQL relational data and profile pictures)** → link:database-integration.adoc#storage-model[Storage Model]
 * **Schema migration timeline** → link:database-integration.adoc#_migration_history[Migration History]
-* **Docker deployment** → link:deployment.adoc#_docker[Docker]
+* **Docker deployment** → link:deployment.adoc#_docker_compose[Docker Compose]
 * **Kubernetes deployment** → link:deployment.adoc#_kubernetes[Kubernetes]
-* **Scaling trade-offs** → link:deployment.adoc#_scaling_considerations[Scaling Considerations]
-* **Secrets & certificates** → link:../auth/README.adoc[Auth Folder]
+* **Tests and validation** → link:deployment.adoc#_validate_before_deploying[Validate before deploying]
+* **SignalR scaling** → link:deployment.adoc#_kubernetes[Kubernetes]
+* **Deployment secrets** → link:deployment.adoc#_deploy[Deploy]

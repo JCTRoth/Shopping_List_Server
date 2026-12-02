@@ -4,20 +4,31 @@ set -euo pipefail
 # ── Configuration ─────────────────────────────────────────────────────────
 PROJECT="shoppinglist-api"
 SUBDOMAIN="api"
-REGISTRY="${REGISTRY:-ghcr.io/danielroth1}"
-IMAGE="${REGISTRY}/${PROJECT}"
-TAG="${TAG:-latest}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # ── Load shared config ────────────────────────────────────────────────────
 if [ -f "$REPO_ROOT/.env.deploy" ]; then
+  # shellcheck disable=SC1091
   source "$REPO_ROOT/.env.deploy"
 elif [ -f "$REPO_ROOT/../.env.deploy" ]; then
+  # shellcheck disable=SC1091
   source "$REPO_ROOT/../.env.deploy"
 else
-  echo "WARNING: .env.deploy not found — set YOURUSER, GHCR_TOKEN, K3S_SERVER manually"
+  echo "WARNING: .env.deploy not found — copy .env.deploy.example and set YOURUSER and GHCR_TOKEN"
 fi
+
+REGISTRY="${REGISTRY:-ghcr.io/${YOURUSER:-danielroth1}}"
+IMAGE="${REGISTRY}/${PROJECT}"
+TAG="${TAG:-latest}"
+REGISTRY_HOST="${REGISTRY%%/*}"
+
+# build-push.sh runs as a child process and must use the same registry/tag that
+# this script later passes to `kubectl set image`.
+export REGISTRY TAG YOURUSER
+
+: "${YOURUSER:?Set YOURUSER in .env.deploy (see .env.deploy.example)}"
+: "${GHCR_TOKEN:?Set GHCR_TOKEN in .env.deploy (see .env.deploy.example)}"
 
 KUBECONFIG="${KUBECONFIG:-$HOME/.kube/k3s-erp.yaml}"
 export KUBECONFIG
@@ -37,13 +48,7 @@ kubectl cluster-info
 
 # ── Build & push ──────────────────────────────────────────────────────────
 echo ""
-echo "▶ Building & pushing ${IMAGE}:${TAG}..."
-docker buildx build \
-  --platform linux/amd64 \
-  --tag "${IMAGE}:${TAG}" \
-  --push \
-  "$REPO_ROOT"
-echo "  ✓ Pushed"
+bash "$SCRIPT_DIR/build-push.sh"
 
 # ── Create namespace & pull secret ────────────────────────────────────────
 echo ""
@@ -52,7 +57,7 @@ kubectl create namespace "$PROJECT" --dry-run=client -o yaml | kubectl apply -f 
 
 echo "▶ Creating/updating GHCR pull secret..."
 kubectl create secret docker-registry ghcr-secret \
-  --docker-server=ghcr.io \
+  --docker-server="$REGISTRY_HOST" \
   --docker-username="${YOURUSER}" \
   --docker-password="${GHCR_TOKEN}" \
   --namespace="$PROJECT" \
@@ -84,36 +89,12 @@ fi
 
 MAIL_PASSWORD="${MAIL_PASSWORD:-$(read_secret AppSettings__NoReplyEMailPassword)}"
 
-# ── Object storage credentials (shared by MinIO and the API) ──────
-MINIO_ACCESS_KEY="${MINIO_ACCESS_KEY:-$(read_secret AppSettings__ObjectStorage__AccessKey)}"
-if [ -z "$MINIO_ACCESS_KEY" ]; then
-  MINIO_ACCESS_KEY="shoppinglist"
-fi
-
-MINIO_SECRET_KEY="${MINIO_SECRET_KEY:-$(read_secret AppSettings__ObjectStorage__SecretKey)}"
-if [ -z "$MINIO_SECRET_KEY" ]; then
-  MINIO_SECRET_KEY="$(openssl rand -hex 24)"
-  echo "▶ Generated new object-storage credentials"
-else
-  echo "▶ Reusing existing object-storage credentials"
-fi
-
-echo "▶ Creating/updating object storage secret..."
-kubectl create secret generic shoppinglist-minio-secrets \
-  --namespace="$PROJECT" \
-  --from-literal=MINIO_ROOT_USER="$MINIO_ACCESS_KEY" \
-  --from-literal=MINIO_ROOT_PASSWORD="$MINIO_SECRET_KEY" \
-  --dry-run=client -o yaml | kubectl apply -f -
-echo "  ✓ Object storage secret ready"
-
 echo "▶ Creating/updating application secret..."
 kubectl create secret generic shoppinglist-api-secrets \
   --namespace="$PROJECT" \
   --from-literal=AppSettings__Secret="$JWT_SECRET" \
   --from-literal=AppSettings__DbPassword="$DB_PASSWORD" \
   --from-literal=AppSettings__NoReplyEMailPassword="$MAIL_PASSWORD" \
-  --from-literal=AppSettings__ObjectStorage__AccessKey="$MINIO_ACCESS_KEY" \
-  --from-literal=AppSettings__ObjectStorage__SecretKey="$MINIO_SECRET_KEY" \
   --dry-run=client -o yaml | kubectl apply -f -
 echo "  ✓ Application secret ready"
 
@@ -122,23 +103,41 @@ echo ""
 echo "▶ Applying manifests..."
 kubectl apply -f "$REPO_ROOT/k8s/"
 
-# ── Wait for PostgreSQL, MinIO, then the API ───────────────────────
+# The manifest carries a bootstrap image so it is valid on its own. Point the
+# Deployment at the exact registry/tag that was just built.
+kubectl set image deployment/"$PROJECT" app="${IMAGE}:${TAG}" -n "$PROJECT"
+
+# ── Wait for PostgreSQL and Redis ──────────────────────────────────
 echo ""
 echo "▶ Waiting for PostgreSQL..."
 kubectl rollout status deployment/shoppinglist-api-postgres -n "$PROJECT" --timeout=300s
 
 echo ""
-echo "▶ Waiting for MinIO..."
-kubectl rollout status deployment/shoppinglist-minio -n "$PROJECT" --timeout=300s
+echo "▶ Waiting for Redis..."
+kubectl rollout status deployment/shoppinglist-api-redis -n "$PROJECT" --timeout=300s
 
-# "latest" with an unchanged manifest does not restart the pods, so force it
-# to pick up the freshly pushed image.
-echo ""
-echo "▶ Restarting API to pull ${TAG}..."
-kubectl rollout restart deployment/"$PROJECT" -n "$PROJECT"
+# "latest" is mutable, so an unchanged pod template does not pull the new
+# image. Other tags already trigger a rollout through `kubectl set image`.
+if [ "$TAG" = "latest" ]; then
+  echo ""
+  echo "▶ Restarting API to pull ${TAG}..."
+  kubectl rollout restart deployment/"$PROJECT" -n "$PROJECT"
+fi
 
 echo "▶ Waiting for deployment..."
 kubectl rollout status deployment/"$PROJECT" -n "$PROJECT" --timeout=300s
+
+# Existing profile pictures are intentionally not migrated. Remove the retired
+# MinIO resources only after the PostgreSQL-backed API has rolled out.
+echo "▶ Removing retired MinIO resources..."
+kubectl delete \
+  deployment/shoppinglist-minio \
+  service/minio \
+  pvc/shoppinglist-minio-data \
+  ingress/shoppinglist-minio-ingress \
+  secret/shoppinglist-minio-secrets \
+  -n "$PROJECT" \
+  --ignore-not-found
 
 # ── Show status ───────────────────────────────────────────────────────────
 echo ""

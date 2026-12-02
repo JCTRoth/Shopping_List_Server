@@ -2,6 +2,10 @@
 **/.classpath
 **/.dockerignore
 **/.env
+**/.env.deploy
+**/auth
+**/*.p8
+**/secrets.json
 **/.git
 **/.gitignore
 **/.project

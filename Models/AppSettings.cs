@@ -3,7 +3,6 @@ namespace ShoppingListServer.Helpers
     public class AppSettings
     {
         public string Secret { get; set; }
-        public ObjectStorageSettings ObjectStorage { get; set; } = new ObjectStorageSettings();
         public string NoReplyEMailHost { get; set; }
         public int NoReplyEMailPort { get; set; }
         public string NoReplyEMailAddress { get; set; }

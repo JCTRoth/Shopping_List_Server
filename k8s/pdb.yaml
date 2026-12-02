@@ -1,10 +1,12 @@
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: shopping-list-server
-  namespace: shopping-list
+  name: shoppinglist-api
+  namespace: shoppinglist-api
 spec:
-  minAvailable: 1
+  # The API starts with one replica. minAvailable: 1 would make every voluntary
+  # eviction (node drain/upgrade) impossible, so allow one pod to be disrupted.
+  maxUnavailable: 1
   selector:
     matchLabels:
-      app.kubernetes.io/name: shopping-list-server
+      app: shoppinglist-api

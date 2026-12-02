@@ -7,13 +7,14 @@
 
 == Overview
 
-The Shopping List Server uses Entity Framework Core (EF Core) with PostgreSQL (or SQLite for local
-runs and tests):
+The Shopping List Server uses Entity Framework Core (EF Core) with PostgreSQL by default. SQLite
+is an optional local/test provider selected with `UseSQLite: true`:
 
-* **Relational database**: Stores everything about a shopping list — metadata (owner, share token,
-  change stamp, version), content (name, category, date, notes) and one row per item.
-* **Object storage** (S3-compatible; MinIO in the cluster): Stores profile-picture bytes. The API keeps
-  no user data on its own filesystem.
+* **PostgreSQL**: Stores users, shopping lists and their items, profile-image metadata, and profile
+  picture bytes in a `bytea` column.
+* **Redis**: Carries ephemeral SignalR backplane messages between API replicas. It is not a database
+  and does not store application records.
+* The API does not write user data to its local filesystem.
 
 The item rows replace the previous per-list JSON document, so a count change is a single-row update
 instead of a read/parse/write of the whole list.
@@ -24,66 +25,55 @@ For the JSON formats used in API communication, see link:api-json-exchange.adoc[
 
 == Database Providers
 
-The server supports two database providers, switchable via configuration.
+The application supports PostgreSQL and SQLite providers, selected via configuration.
 
-=== MySQL (Production)
+=== PostgreSQL (Default)
 
-Primary database for production and Docker deployments. Uses the https://github.com/PomeloFoundation/Pomelo.EntityFrameworkCore.MySql[Pomelo.EntityFrameworkCore.MySql] provider.
+The production, Docker Compose, and Kubernetes database. Uses the
+https://www.npgsql.org/efcore/[Npgsql Entity Framework Core provider].
 
 .appsettings.json
 [source,json]
 ----
 {
   "AppSettings": {
-    "DbServerAddress": "server=localhost;",
-    "DbServerAddressDocker": "server=db;port=3306;",
+    "DbServerAddress": "Host=localhost;Port=5432;",
+    "DbServerAddressDocker": "Host=db;Port=5432;",
     "DbName": "shoppinglistserver",
-    "DbUser": "ShoppingListDBUser",
+    "DbUser": "shoppinglist",
     "DbPassword": "REPLACE_WITH_DB_PASSWORD",
-    "UseDocker": "True"
-  }
+    "UseDocker": "False"
+  },
+  "UseSQLite": false
 }
 ----
 
-The connection string is assembled at runtime:
+`Startup` chooses the local or Docker host from `AppSettings:UseDocker`, builds a safely escaped
+Npgsql connection string from the configured user, password, and database, and retries transient
+PostgreSQL failures. The file defaults to `False` (the PostgreSQL host is `localhost`); the Compose
+stack and Kubernetes ConfigMap override it to `True` and supply their own host names.
 
 [source,csharp]
 ----
-string dbServerAddress = appSettings.UseDocker == "False"
-    ? appSettings.DbServerAddress
-    : appSettings.DbServerAddressDocker;
-
-string connectionString = dbServerAddress +
-    "user=" + appSettings.DbUser + ";" +
-    "password=" + appSettings.DbPassword + ";" +
-    "database=" + appSettings.DbName + ";";
-
-ServerVersion version = ServerVersion.AutoDetect(connectionString);
-options.UseMySql(connectionString, version);
+if (Configuration.GetValue<bool>("UseSQLite"))
+    options.UseSqlite("Data Source=shoppinglist.db");
+else
+    options.UseNpgsql(
+        connectionString,
+        npgsql => npgsql.EnableRetryOnFailure(5, TimeSpan.FromSeconds(5), null));
 ----
 
-=== SQLite (Development)
+=== SQLite (Optional)
 
-Used for local development when `UseSQLite` is `true` in `auth/devMode.json`.
+SQLite is available for tests or standalone local runs when `UseSQLite` is `true` in application
+configuration. PostgreSQL remains the supported production provider.
 
 [source,csharp]
 ----
 options.UseSqlite("Data Source=shoppinglist.db");
 ----
 
-Creates a single file `shoppinglist.db` in the project root.
-
-=== Provider Selection Logic
-
-[source,csharp]
-----
-bool useSQLite = Configuration.GetValue<bool>("UseSQLite");
-
-if (useSQLite)
-    options.UseSqlite("Data Source=shoppinglist.db");
-else
-    options.UseMySql(connectionString, serverVersion);
-----
+The database file is `shoppinglist.db` in the application working directory.
 
 === NuGet Packages
 
@@ -91,12 +81,12 @@ else
 |===
 | Package | Version | Purpose
 
-| `Pomelo.EntityFrameworkCore.MySql` | 7.0.0 | MySQL database provider
+| `Npgsql.EntityFrameworkCore.PostgreSQL` | 7.0.11 | PostgreSQL database provider
 | `Microsoft.EntityFrameworkCore.Sqlite` | 7.0.11 | SQLite database provider
 | `Microsoft.EntityFrameworkCore.Proxies` | 7.0.11 | Lazy loading proxy support
 | `Microsoft.EntityFrameworkCore.Design` | 7.0.11 | Migrations and scaffolding tools
-| `MySql.Data` | 8.1.0 | MySQL .NET connector
-| `Newtonsoft.Json` | 13.0.1 | JSON serialization for file storage
+| `Microsoft.AspNetCore.SignalR.StackExchangeRedis` | 10.0.15 | Redis SignalR backplane
+| `Newtonsoft.Json` | 13.0.1 | JSON serialization for API payloads
 |===
 
 '''
@@ -110,10 +100,11 @@ The `AppDb` class in `Database/AppDb.cs` is the central database context.
 [source,csharp]
 ----
 public DbSet<User> Users { get; set; }
+public DbSet<ProfilePictureData> ProfilePictureData { get; set; }
 public DbSet<ShoppingList> ShoppingLists { get; set; }
 ----
 
-NOTE: Other entities (tokens, permissions, contacts) are accessed via `_db.Set<T>()` or through navigation properties on `User` and `ShoppingList`.
+NOTE: Other entities (tokens, permissions, contacts, and `ImageInfo`) are accessed via `_db.Set<T>()` or through navigation properties on `User` and `ShoppingList`.
 
 === Lazy Loading
 
@@ -154,12 +145,9 @@ foreach (var entityType in modelBuilder.Model.GetEntityTypes())
 
 This ensures timestamp consistency regardless of the server's local timezone.
 
-=== Character Set
+=== Text Encoding
 
-[source,csharp]
-----
-modelBuilder.HasCharSet(null, true);  // UTF-8 support
-----
+PostgreSQL stores text in UTF-8. The former MySQL-specific character-set configuration is not used.
 
 '''
 
@@ -187,7 +175,8 @@ modelBuilder.HasCharSet(null, true);  // UTF-8 support
 │  IsVerified           │
 ├──────────────────────┤
 │  FK: ContactShareIdId │──── 1:1 ──── ExpirationToken
-│  FK: ProfilePicInfoId │──── 1:1 ──── ImageInfo
+│  ProfilePictureData   │──── 1:1 ──── bytea
+│  FK: ProfilePicInfoId │──── 1:1 ──── ImageInfo metadata
 ├──────────────────────┤
 │  1:n → FcmToken       │
 │  1:n → PasswordAccess  │
@@ -232,7 +221,7 @@ User ──── n:n (via UserContact) ──── User
 |===
 | Property | Type | DB Column | Notes
 
-| `Id` | string | `varchar(255)` PK | GUID, `[Key, Required]`
+| `Id` | string | `text` PK | GUID, `[Key, Required]`
 | `EMail` | string | nullable | Used for authentication
 | `FirstName` | string | nullable |
 | `LastName` | string | nullable |
@@ -241,7 +230,7 @@ User ──── n:n (via UserContact) ──── User
 | `ColorArgb` | int? | nullable | `System.Drawing.Color.ToArgb()` value
 | `Color` | Color? | _not mapped_ | Computed from `ColorArgb`
 | `PasswordHash` | string | nullable | PBKDF2-SHA512 hash
-| `Salt` | byte[] | `varbinary(16)` | `[MaxLength(16)]`
+| `Salt` | byte[] | `bytea` | `[MaxLength(16)]`
 | `Role` | string | not null | Default: `"user"`, `[JsonIgnore]`
 | `Token` | string | nullable | JWT bearer token
 | `IsVerified` | bool | not null | Default: `false`
@@ -261,6 +250,7 @@ User ──── n:n (via UserContact) ──── User
 | `UserContactsThis` | `List<UserContact>` | 1:n (as source)
 | `UserContactsOthers` | `List<UserContact>` | 1:n (as target)
 | `ProfilePictureInfo` | `ImageInfo` | 1:1 (FK: `ProfilePictureInfoId`)
+| `ProfilePictureData` | `ProfilePictureData` | 1:1, cascade delete
 |===
 
 === ShoppingList
@@ -438,7 +428,7 @@ Alternative passwords created via social media authentication fallback.
 
 === ImageInfo
 
-Profile picture transformation data.
+Profile picture transformation metadata, stored in the relational database.
 
 [cols="2,1,3", options="header"]
 |===
@@ -451,6 +441,20 @@ Profile picture transformation data.
 | `Rotation` | double | Rotation in degrees
 | `LastChangeTransformationTime` | DateTime | Last transform update
 | `LastChangeImageFileTime` | DateTime | Last image file upload
+|===
+
+=== ProfilePictureData
+
+The image bytes and MIME type are stored separately from the transformation metadata. Each user has
+at most one row; `UserId` is both the primary key and a cascading foreign key to `Users.Id`.
+
+[cols="2,1,3", options="header"]
+|===
+| Property | PostgreSQL type | Notes
+
+| `UserId` | `text` PK/FK | One-to-one relationship with `Users`
+| `Data` | `bytea` | Original uploaded image bytes
+| `ContentType` | `text` | Returned as the HTTP response content type
 |===
 
 '''
@@ -489,17 +493,20 @@ that whole document. With one row per item, a count change is a single-row
   optimistic concurrency token: a losing writer is retried from a fresh read
   (up to three attempts) instead of silently overwriting the other change.
 
-=== Profile Pictures (Object Storage)
+=== Profile Pictures (PostgreSQL)
 
-Profile pictures do not touch the database or the API's filesystem:
+Profile-picture bytes are stored in the `ProfilePictureData` table:
 
-* Bytes live in S3-compatible object storage keyed by `profile-pictures/{userId}.jpg`
-  (`IObjectStorage` / `S3ObjectStorage`; MinIO in the cluster).
-* `ImageInfo` (`X`, `Y`, `Scale`, `Rotation` and the two timestamps) stays in
-  PostgreSQL as metadata; the server never transforms the image.
-* `GET /Users/profile_picture/{userId}` performs the association check and then
-  answers `302` with a short-lived pre-signed URL (`Cache-Control: no-store`).
-* The bucket is created at startup if it is missing.
+* `ProfilePictureData.Data` stores image bytes as PostgreSQL `bytea`, and `ContentType` stores the
+  response MIME type.
+* `ImageInfo` retains crop offsets, scale, rotation, and change timestamps as relational metadata.
+* `GET /Users/profile_picture/{userId}` checks the caller's association with the target user and
+  returns the image bytes directly with the stored content type (`Cache-Control: no-store`).
+* `DELETE /Users/profile_picture` removes both the user's image bytes and associated image metadata.
+
+The migration from object storage clears legacy `ProfilePictureInfoId` references and `ImageInfo`
+rows, then creates `ProfilePictureData`. Existing MinIO bytes are intentionally not migrated;
+affected users need to upload a new picture.
 
 Because no user data is written locally, the API pod needs no volume and the
 deployment can use `RollingUpdate`.
@@ -626,7 +633,9 @@ services.AddDbContextPool<AppDb>(options => {
     if (useSQLite)
         options.UseSqlite("Data Source=shoppinglist.db");
     else
-        options.UseMySql(connectionString, serverVersion);
+        options.UseNpgsql(
+            connectionString,
+            npgsql => npgsql.EnableRetryOnFailure(5, TimeSpan.FromSeconds(5), null));
 
     options.EnableDetailedErrors();
     if (env.IsDevelopment())
@@ -679,7 +688,8 @@ dotnet ef database update
 
 == Migration History
 
-The schema has evolved through {migration-count} migrations since April 2021:
+The migration classes in `Migrations/` are the source of truth for the schema. Notable changes
+include:
 
 [cols="1,2,3", options="header"]
 |===
@@ -741,100 +751,32 @@ The schema has evolved through {migration-count} migrations since April 2021:
 
 | 2023-10-03 | `FcmTokensPrimaryKey`
 | Changed `FcmToken` PK from single ID to composite `(UserId, Token)`
+
+| 2026-12-02 | `ReplaceObjectStorageWithPostgresBytea`
+| Cleared legacy profile-image metadata references and rows, then added `ProfilePictureData` with PostgreSQL `bytea` image bytes and MIME type.
 |===
 
 '''
 
-== Database Schema (MySQL)
+== Schema Management
 
-.Complete MySQL schema
+Use EF Core migrations to create or update the database. Do not apply a hand-maintained SQL schema;
+the provider-aware migration classes and `AppDbModelSnapshot` define the current model.
+
+[source,bash]
+----
+dotnet ef database update
+dotnet ef migrations add <MigrationName>
+----
+
+The profile-picture table in PostgreSQL has this shape:
+
 [source,sql]
 ----
-CREATE SCHEMA shoppinglistserver CHARACTER SET utf8mb4;
-
--- Core tables
-CREATE TABLE Users (
-    Id          VARCHAR(255) NOT NULL PRIMARY KEY,
-    EMail       VARCHAR(255) NULL,
-    FirstName   LONGTEXT NULL,
-    LastName    LONGTEXT NULL,
-    Username    VARCHAR(255) NULL,          -- Unicode support
-    ExternalId  LONGTEXT NULL,
-    ColorArgb   INT NULL,
-    PasswordHash LONGTEXT NULL,
-    Salt        VARBINARY(16) NULL,
-    Role        LONGTEXT NOT NULL DEFAULT 'user',
-    Token       LONGTEXT NULL,
-    IsVerified  TINYINT(1) NOT NULL DEFAULT 0,
-    ContactShareIdId VARCHAR(255) NULL,     -- FK → ExpirationToken
-    ProfilePictureInfoId VARCHAR(255) NULL  -- FK → ImageInfo
-);
-
-CREATE TABLE ShoppingLists (
-    SyncId               VARCHAR(255) NOT NULL PRIMARY KEY,
-    LastChangeServerTime DATETIME(6) NOT NULL,
-    OwnerId              VARCHAR(255) NULL,     -- FK → Users (RESTRICT)
-    ShareIdId            VARCHAR(255) NULL      -- FK → ExpirationToken
-);
-
--- Join tables
-CREATE TABLE ShoppingListPermission (
-    ShoppingListId VARCHAR(255) NOT NULL,   -- FK → ShoppingLists
-    UserId         VARCHAR(255) NOT NULL,   -- FK → Users
-    PermissionType INT NOT NULL,            -- Flags enum
-    PRIMARY KEY (ShoppingListId, UserId)
-);
-
-CREATE TABLE UserContact (
-    UserSourceId    VARCHAR(255) NOT NULL,  -- FK → Users
-    UserTargetId    VARCHAR(255) NOT NULL,  -- FK → Users
-    UserContactType INT NOT NULL,           -- Enum
-    PRIMARY KEY (UserSourceId, UserTargetId)
-);
-
--- Token tables
-CREATE TABLE ExpirationToken (
-    Id             VARCHAR(255) NOT NULL PRIMARY KEY,
-    Data           LONGTEXT NULL,
-    ExpirationTime DATETIME(6) NOT NULL
-);
-
-CREATE TABLE EMailVerificationToken (
-    Id             VARCHAR(255) NOT NULL PRIMARY KEY,
-    UserId         VARCHAR(255) NOT NULL,   -- FK → Users (RESTRICT)
-    UrlCode        LONGTEXT NULL,
-    ExpirationTime DATETIME(6) NOT NULL
-);
-
-CREATE TABLE ResetPasswordToken (
-    Id             VARCHAR(255) NOT NULL PRIMARY KEY,
-    UserId         VARCHAR(255) NOT NULL,   -- FK → Users (RESTRICT)
-    Code           LONGTEXT NULL,
-    ExpirationTime DATETIME(6) NOT NULL
-);
-
--- Supporting tables
-CREATE TABLE FcmToken (
-    UserId VARCHAR(255) NOT NULL,           -- FK → Users
-    Token  VARCHAR(255) NOT NULL,
-    PRIMARY KEY (UserId, Token)
-);
-
-CREATE TABLE PasswordAccess (
-    Id           VARCHAR(255) NOT NULL PRIMARY KEY,
-    UserId       VARCHAR(255) NOT NULL,     -- FK → Users
-    PasswordHash LONGTEXT NULL,
-    Salt         VARBINARY(16) NULL
-);
-
-CREATE TABLE ImageInfo (
-    Id                          VARCHAR(255) NOT NULL PRIMARY KEY,
-    X                           INT NOT NULL,
-    Y                           INT NOT NULL,
-    Scale                       DOUBLE NOT NULL,
-    Rotation                    DOUBLE NOT NULL,
-    LastChangeTransformationTime DATETIME(6) NOT NULL,
-    LastChangeImageFileTime     DATETIME(6) NOT NULL
+CREATE TABLE "ProfilePictureData" (
+    "UserId" text PRIMARY KEY REFERENCES "Users" ("Id") ON DELETE CASCADE,
+    "Data" bytea NOT NULL,
+    "ContentType" text NOT NULL
 );
 ----
 

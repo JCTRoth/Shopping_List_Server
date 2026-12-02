@@ -1,8 +1,8 @@
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: shopping-list-network
-  namespace: shopping-list
+  name: shoppinglist-api-network
+  namespace: shoppinglist-api
 spec:
   podSelector: {}      # applies to all pods in namespace
   policyTypes:
@@ -12,11 +12,14 @@ spec:
     # Allow traffic between pods in the namespace
     - from:
         - podSelector: {}
-    # Allow ingress controller traffic to the API
+    # Allow traffic from the k3s Traefik ingress controller.
     - from:
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: ingress-nginx
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
       ports:
         - port: 5678
           protocol: TCP

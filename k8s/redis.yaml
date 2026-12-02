@@ -1,0 +1,64 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: shoppinglist-api-redis
+  namespace: shoppinglist-api
+  labels:
+    app: shoppinglist-api-redis
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # one ephemeral backplane instance; avoid split-brain during rollout
+  selector:
+    matchLabels:
+      app: shoppinglist-api-redis
+  template:
+    metadata:
+      labels:
+        app: shoppinglist-api-redis
+    spec:
+      containers:
+        - name: redis
+          image: redis:7-alpine
+          args:
+            - redis-server
+            - --save
+            - ""
+            - --appendonly
+            - "no"
+          ports:
+            - name: redis
+              containerPort: 6379
+          resources:
+            requests:
+              memory: "64Mi"
+              cpu: "50m"
+            limits:
+              memory: "256Mi"
+              cpu: "500m"
+          readinessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 6
+          livenessProbe:
+            exec:
+              command: ["redis-cli", "ping"]
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis
+  namespace: shoppinglist-api
+spec:
+  type: ClusterIP
+  selector:
+    app: shoppinglist-api-redis
+  ports:
+    - name: redis
+      port: 6379
+      targetPort: 6379

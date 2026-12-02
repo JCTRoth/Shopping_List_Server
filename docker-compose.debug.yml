@@ -1,54 +1,19 @@
-version: '3.4'
-
+# Run the API in the SDK container for hot reload.
 services:
-  db:
-    platform: linux/x86_64
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: shoppinglistserver
-      POSTGRES_USER: shoppinglist
-      POSTGRES_PASSWORD: ${DB_PASSWORD}
-    volumes:
-      - dbdata:/var/lib/postgresql/data
-    restart: always
-
   shoppinglistserver:
-    depends_on:
-      - db
-      - minio
-    image: shoppinglistserver
     build:
-      context: .
-      dockerfile: ./Dockerfile
-    volumes: # mount the ssl certificate files folder in the docker image
-        - "/etc/timezone:/etc/timezone:ro"
-        - "/etc/localtime:/etc/localtime:ro"
-        - type: bind
-          source: /etc/letsencrypt/kestrel/ # this folder contains the certificat files
-          target: /app/auth/cert-files/
-        - type: bind
-          source: /etc/letsencrypt/apple-keys/ # this folder contains apple keys
-          target: /app/auth/
+      target: build-env
     environment:
-      AppSettings__ObjectStorage__InternalServiceUrl: http://minio:9000
-      AppSettings__ObjectStorage__PublicServiceUrl: http://localhost:9000
-    command: ["sh", "-c", "pip install debugpy -t /tmp && python /tmp/debugpy --wait-for-client --listen 0.0.0.0:5678 Main.py "]
-    ports:
-      - 5678:5678
-
-  minio:
-    image: minio/minio:RELEASE.2024-12-18T13-15-44Z
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-shoppinglist}
-      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-sl_dev_minio_pw_2026}
+      ASPNETCORE_ENVIRONMENT: Development
+      AppSettings__UseDocker: "True"
+      ConnectionStrings__Redis: "redis:6379,abortConnect=false"
     volumes:
-      - miniodata:/data
-    ports:
-      - 127.0.0.1:9000:9000
-      - 127.0.0.1:9001:9001
-    restart: always
-
-volumes:
-  dbdata:
-  miniodata:
+      - .:/app
+    entrypoint:
+      - dotnet
+      - watch
+      - run
+      - --project
+      - /app/WebApi.csproj
+      - --urls
+      - http://0.0.0.0:5678

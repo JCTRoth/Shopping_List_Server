@@ -20,6 +20,7 @@ namespace ShoppingListServer.Database
     public class AppDb : DbContext
     {
         public DbSet<User> Users { get; set; }
+        public DbSet<ProfilePictureData> ProfilePictureData { get; set; }
         //public DbSet<string> SyncIDs { get; set; }
         public DbSet<ShoppingList> ShoppingLists { get; set; }
 
@@ -95,6 +96,19 @@ namespace ShoppingListServer.Database
             modelBuilder.Entity<ShoppingList>()
                 .Property(list => list.Version)
                 .IsConcurrencyToken();
+
+            modelBuilder.Entity<ProfilePictureData>(picture =>
+            {
+                picture.HasKey(data => data.UserId);
+                picture.Property(data => data.Data).IsRequired();
+                picture.Property(data => data.ContentType).IsRequired();
+            });
+
+            modelBuilder.Entity<User>()
+                .HasOne(user => user.ProfilePictureData)
+                .WithOne()
+                .HasForeignKey<ProfilePictureData>(picture => picture.UserId)
+                .OnDelete(DeleteBehavior.Cascade);
 
             // Store DateTime in Database in UTC, see
             // https://stackoverflow.com/a/61243301

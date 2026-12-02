@@ -5,367 +5,125 @@
 :icons: font
 :source-highlighter: highlight.js
 
-== Overview
+== Supported architecture
 
-The Shopping List Server supports three deployment modes:
+The supported deployment uses:
 
-[cols="1,2,2", options="header"]
-|===
-| Mode | When to use | Files
+* **PostgreSQL** for relational data and profile-picture bytes (`bytea`).
+* **Redis** as the SignalR backplane, so API replicas can exchange hub messages.
+* **ASP.NET Core API** with no local data volume. PostgreSQL owns persistent user data; Redis is
+  ephemeral and can be rebuilt.
 
-| Docker Compose
-| Single-server or VPS deployments
-| `docker/`
+MinIO and the previous MySQL manifests have been retired. The profile-picture migration clears
+legacy image metadata; existing MinIO pictures are intentionally not migrated and users must upload
+them again.
 
-| Kubernetes
-| Multi-node clusters, cloud-managed Kubernetes
-| `k8s/`
+== Docker Compose
 
-| Bare-metal .NET
-| Development without containers
-| See link:../README.adoc#_local_server_setup[Local Server Setup]
-|===
+The root `Dockerfile` and `docker-compose.yml` are the canonical Compose setup.
 
-All sensitive configuration (passwords, JWT secrets, API keys) is kept out of image layers and injected via environment variables or Kubernetes Secrets.
-
-For API and database architecture details, see link:api-json-exchange.adoc[API JSON Exchange Reference] and link:database-integration.adoc[Database Integration].
-
-'''
-
-== Docker
-
-All Docker files live in the `docker/` folder.
-
-[source]
-----
-docker/
-├── .env.example              # Environment variable template
-├── Dockerfile                # Multi-stage production image
-├── docker-compose.yml        # Production compose
-└── docker-compose.debug.yml  # Development override (hot-reload)
-----
-
-=== Dockerfile Improvements
-
-The updated Dockerfile fixes several issues from the original:
-
-[cols="1,2", options="header"]
-|===
-| Change | Reason
-
-| Multi-stage build with named stages
-| Cleaner layer caching; debug compose can target the SDK stage
-
-| Single `ENTRYPOINT` (no dual `CMD`)
-| Original had two `CMD` lines -- only the last one executed, so EF migration never ran. Migrations are handled by the app at startup (`context.Database.Migrate()` in `Startup.Configure()`).
-
-| Non-root user (`appuser`)
-| Principle of least privilege -- the container process no longer runs as root
-
-| `HEALTHCHECK` instruction
-| Docker and orchestrators can detect unhealthy containers
-
-| No hardcoded Firebase path
-| `GOOGLE_APPLICATION_CREDENTIALS` is injected via environment variable
-|===
-
-=== Quick Start
+=== First start
 
 [source,bash]
 ----
-cd docker/
-
-# 1. Create .env from template
 cp .env.example .env
-
-# 2. Edit .env — at minimum set DB_PASSWORD, DB_ROOT_PASSWORD, JWT_SECRET
-nano .env
-
-# 3. Build and start
+# For a localhost stack the example values work as-is.
+# On a server, replace DB_PASSWORD and JWT_SECRET with strong values first.
 docker compose up --build -d
-
-# 4. Verify
-curl -I http://localhost:5678/users/test
-# Expected: HTTP/1.1 200 OK
-
-# 5. View logs
-docker compose logs -f shoppinglistserver
+curl -i http://localhost:5678/users/test
 ----
 
-=== Development Mode (Hot-Reload)
+`API_PORT`, `DB_PORT`, `REDIS_PORT`, and `ADMINER_PORT` in `.env` change the published host ports;
+the containers always listen on their internal ports. When running the API from source, keep
+`DB_PORT` and `REDIS_PORT` aligned with `appsettings.Development.json`. The Compose stack contains
+PostgreSQL, Redis, the API, and Adminer. PostgreSQL and Redis ports are
+published on loopback only; Adminer is available at `http://localhost:8080`. Profile-picture bytes
+are stored in PostgreSQL, so no MinIO service or API volume is required.
+
+=== Local source debugging
+
+The same PostgreSQL and Redis services can run in Compose while the API runs on the host:
 
 [source,bash]
 ----
-cd docker/
+cp .env.example .env
+docker compose up -d --no-deps db redis adminer
+ASPNETCORE_ENVIRONMENT=Development dotnet run --project WebApi.csproj --no-launch-profile
+----
 
+The source API listens on `http://localhost:5677`; the container API listens on port `5678`.
+The VS Code task **local: start** performs these steps. The hot-reload Compose override is:
+
+[source,bash]
+----
 docker compose -f docker-compose.yml -f docker-compose.debug.yml up --build
 ----
 
-This mounts the source code into the container and runs `dotnet watch`, so code changes are automatically compiled and the server restarts.
-
-=== Environment Variables
-
-All application settings can be overridden via `AppSettings__<key>` environment variables (ASP.NET Core's `__` separator maps to JSON nesting).
-
-.docker/.env.example
-[source,properties]
-----
-# Database
-DB_PASSWORD=...
-DB_ROOT_PASSWORD=...
-DB_NAME=shoppinglistserver
-DB_USER=ShoppingListDBUser
-
-# JWT
-JWT_SECRET=...
-
-# Email
-NOREPLY_EMAIL_PASSWORD=...
-
-# Firebase (optional)
-USE_FIREBASE=false
-GOOGLE_APPLICATION_CREDENTIALS=/app/auth/firebase-adminsdk.json
-
-# TLS
-USE_HTTPS_REDIRECT=False
-----
-
-=== TLS Certificates
-
-To enable HTTPS, uncomment the volume mounts in `docker-compose.yml` and set `USE_HTTPS_REDIRECT=True`:
-
-[source,yaml]
-----
-volumes:
-  - type: bind
-    source: /etc/letsencrypt/kestrel/
-    target: /app/auth/cert-files/
-    read_only: true
-----
-
-=== Data Persistence
-
-[cols="1,2", options="header"]
-|===
-| Volume | Contents
-
-| `dbdata`
-| PostgreSQL data directory (`/var/lib/postgresql/data`)
-
-| `miniodata`
-| Profile-picture objects (`/data` in the MinIO container)
-|===
-
-Shopping lists live in PostgreSQL; the API container mounts no volume of its own. Both volumes survive
-`docker compose down`. To fully reset, run `docker compose down -v`.
-
-'''
-
 == Kubernetes
 
-All Kubernetes manifests live in the `k8s/` folder.
+The manifests in `k8s/` and `scripts/deploy.sh` use the `shoppinglist-api` namespace. The stack
+contains the API, PostgreSQL, Redis, a ClusterIP service, and a Traefik ingress. The API deployment
+can scale to five replicas because all SignalR instances use the Redis backplane.
 
-[source]
-----
-k8s/
-├── namespace.yaml        # shopping-list namespace
-├── secrets.yaml          # Sensitive credentials (template)
-├── configmap.yaml        # Non-sensitive configuration
-├── pvc.yaml              # Persistent volume claims (MySQL + app data)
-├── mysql.yaml            # MySQL StatefulSet + Service
-├── deployment.yaml       # API server Deployment + Service
-├── ingress.yaml          # Optional Ingress (nginx example)
-├── hpa.yaml              # Horizontal Pod Autoscaler
-├── pdb.yaml              # Pod Disruption Budget
-└── networkpolicy.yaml    # Network isolation rules
-----
+=== Deploy
 
-`minio.yaml` deploys the object storage that holds profile pictures, and `minio-ingress.yaml` publishes
-it as `media.shopping-now.net` (the host that pre-signed URLs are signed for). The API deployment has no
-PersistentVolumeClaim.
-
-=== Architecture
-
-[source]
-----
-                    ┌──────────────────────────┐
-                    │      Ingress (nginx)      │
-                    │  shopping-api.example.com │
-                    └───────────┬──────────────┘
-                                │ :5678
-                    ┌───────────▼──────────────┐
-                    │  Deployment (1-5 replicas)│
-                    │  shopping-list-server     │
-                    │  ┌─────────────────────┐  │
-                    │  │ init: wait-for-mysql │  │
-                    │  │ app: dotnet API      │  │
-                    │  └─────────────────────┘  │
-                    │  PVC: shopping-data (5Gi) │
-                    └───────────┬──────────────┘
-                                │ :3306
-                    ┌───────────▼──────────────┐
-                    │  StatefulSet (1 replica)  │
-                    │  mysql                    │
-                    │  PVC: mysql-data (5Gi)    │
-                    └──────────────────────────┘
-----
-
-=== Deployment Steps
-
-==== 1. Create Namespace
+Configure `.env.deploy` from `.env.deploy.example` with the registry username/token and cluster
+settings. `JWT_SECRET` and `DB_PASSWORD` may be left empty on first deployment;
+`scripts/deploy.sh` generates them and reuses the existing Kubernetes secret on subsequent
+deployments.
 
 [source,bash]
 ----
-kubectl apply -f k8s/namespace.yaml
+cp .env.deploy.example .env.deploy
+# Set YOURUSER and GHCR_TOKEN.
+bash scripts/deploy.sh
 ----
 
-==== 2. Configure Secrets
+The script creates or updates the namespace and secrets, applies `k8s/`, waits for PostgreSQL and
+Redis, then rolls out the API. TLS terminates at the Traefik ingress.
 
-Edit `k8s/secrets.yaml` with real values, then apply:
+The deploy script removes the retired MinIO deployment, service, ingress, PVC, and secret after the
+PostgreSQL-backed API has rolled out. This discards the old profile pictures as agreed. Legacy MySQL
+resources in the old `shopping-list` namespace are not deleted automatically; inspect and remove
+them separately if they still exist.
+
+=== Validate before deploying
+
+Run the repository validation gate before building an image:
 
 [source,bash]
 ----
-# Edit secrets
-nano k8s/secrets.yaml
-
-# Apply
-kubectl apply -f k8s/secrets.yaml
+bash scripts/test.sh
 ----
 
-WARNING: `secrets.yaml` contains placeholder values. Never commit real secrets to version control. In production, use https://sealed-secrets.netlify.app/[Sealed Secrets], https://external-secrets.io/[External Secrets Operator], or your cloud provider's secret manager.
+It restores, builds, and runs the integration tests (SQLite, no external Redis), validates both
+Compose files, checks the Kubernetes manifests for missing Service/ConfigMap/Secret references, and
+rejects retired MinIO/MySQL dependencies. Python 3 with PyYAML is required for the JSON/YAML checks.
 
-==== 3. Apply ConfigMap
+The optional Compose end-to-end test exercises the PostgreSQL migration and Redis connection:
 
 [source,bash]
 ----
-kubectl apply -f k8s/configmap.yaml
+bash scripts/smoke-test.sh
 ----
 
-==== 4. Create Storage
+It uses an isolated Compose project on port `15678`, then removes its containers and volume. Docker
+must be running for this test.
+
+=== Verify and troubleshoot
 
 [source,bash]
 ----
-kubectl apply -f k8s/pvc.yaml
+KUBECONFIG=~/.kube/k3s-erp.yaml kubectl get pods,ingress,svc,certificate -n shoppinglist-api -o wide
+KUBECONFIG=~/.kube/k3s-erp.yaml kubectl logs -n shoppinglist-api -f deploy/shoppinglist-api
 ----
 
-Adjust `storage` sizes in `pvc.yaml` based on expected data volume. Default is 5Gi each.
-
-==== 5. Deploy MySQL
+The API is available at `https://api.shopping-now.net`. If a pod does not become ready, inspect the
+API and dependency logs and verify the `shoppinglist-api-secrets` Secret is present:
 
 [source,bash]
 ----
-kubectl apply -f k8s/mysql.yaml
-
-# Wait for MySQL to be ready
-kubectl -n shopping-list wait --for=condition=ready pod -l app.kubernetes.io/name=mysql --timeout=120s
+kubectl describe pod -n shoppinglist-api
+kubectl logs -n shoppinglist-api deploy/shoppinglist-api-postgres
+kubectl logs -n shoppinglist-api deploy/shoppinglist-api-redis
 ----
-
-==== 6. Deploy the API Server
-
-[source,bash]
-----
-# Build and push the image to your registry
-docker build -t ghcr.io/youruser/shopping-list-server:latest -f docker/Dockerfile .
-docker push ghcr.io/youruser/shopping-list-server:latest
-
-# Update the image reference in deployment.yaml, then apply
-kubectl apply -f k8s/deployment.yaml
-
-# Verify
-kubectl -n shopping-list get pods
-kubectl -n shopping-list logs -f deployment/shopping-list-server
-----
-
-==== 7. Optional: Ingress, HPA, PDB, NetworkPolicy
-
-[source,bash]
-----
-# Ingress — edit host in ingress.yaml first
-kubectl apply -f k8s/ingress.yaml
-
-# Horizontal Pod Autoscaler (requires metrics-server)
-kubectl apply -f k8s/hpa.yaml
-
-# Pod Disruption Budget
-kubectl apply -f k8s/pdb.yaml
-
-# Network Policy (requires a CNI that supports it, e.g. Calico, Cilium)
-kubectl apply -f k8s/networkpolicy.yaml
-----
-
-==== All-in-one Apply
-
-[source,bash]
-----
-kubectl apply -f k8s/
-----
-
-=== Key Design Decisions
-
-[cols="1,3", options="header"]
-|===
-| Decision | Rationale
-
-| MySQL as StatefulSet
-| Databases need stable identity and persistent storage. For production scale, consider a managed database (RDS, Cloud SQL) instead.
-
-| Single API replica by default
-| `replicas: 1` is kept because SignalR has no backplane yet: clients connected to one pod would miss events sent by another. Add Redis (or another backplane) before raising the replica count. The API itself is stateless — lists are in PostgreSQL, pictures in MinIO — so `RollingUpdate` is used and no volume blocks scaling.
-
-| Init container `wait-for-mysql`
-| The API runs migrations at startup. If MySQL isn't ready, the app crashes. The init container blocks until MySQL responds on port 3306.
-
-| Non-root security context
-| `runAsNonRoot: true, runAsUser: 1000` — defense in depth.
-
-| Network Policy
-| Restricts traffic to only what's needed: inter-pod, ingress, SMTP (587), HTTPS (443).
-
-| No TLS termination in-pod
-| TLS is handled at the Ingress level (nginx + cert-manager). The pod serves plain HTTP on 5678.
-|===
-
-=== Scaling Considerations
-
-[WARNING]
-====
-The API keeps no user data on disk: shopping lists are relational rows in PostgreSQL and profile
-pictures are objects in MinIO (see link:database-integration.adoc#storage-model[Storage Model]).
-Scaling is therefore limited by the SignalR hub, not by storage: with more than one replica, clients
-connected to different pods do not receive each other's events until a backplane (e.g. Redis) is added.
-[source,bash]
-----
-# Pod status
-kubectl -n shopping-list get pods -o wide
-
-# API logs
-kubectl -n shopping-list logs -f deployment/shopping-list-server
-
-# MySQL logs
-kubectl -n shopping-list logs -f statefulset/mysql
-
-# Health check
-kubectl -n shopping-list exec -it deployment/shopping-list-server -- curl -s http://localhost:5678/users/test
-
-# HPA status
-kubectl -n shopping-list get hpa
-----
-
-'''
-
-== Comparison: Docker Compose vs Kubernetes
-
-[cols="2,2,2", options="header"]
-|===
-| Feature | Docker Compose | Kubernetes
-
-| Complexity | Low | Medium-High
-| Multi-node | No | Yes
-| Auto-scaling | No | HPA
-| Self-healing | `restart: unless-stopped` | Pod restart + ReplicaSet
-| Secret management | `.env` file | Secrets + external operators
-| TLS | Manual cert mount | Ingress + cert-manager
-| Network isolation | Docker networks | NetworkPolicy
-| Rolling updates | `docker compose up -d` | Built-in rollout strategy
-| Best for | Single server, dev | Production clusters
-|===

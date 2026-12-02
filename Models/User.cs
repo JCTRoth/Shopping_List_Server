@@ -86,6 +86,9 @@ namespace ShoppingListServer.Entities
         [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
         public virtual ImageInfo ProfilePictureInfo { get; set; }
 
+        [JsonIgnore, System.Text.Json.Serialization.JsonIgnore]
+        public virtual ProfilePictureData ProfilePictureData { get; set; }
+
         // Does not copy EMailVerificationTokens.
         public User Copy()
         {

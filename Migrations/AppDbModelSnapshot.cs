@@ -184,6 +184,24 @@ namespace ShoppingListServer.Migrations
                     b.ToTable("PasswordAccess");
                 });
 
+            modelBuilder.Entity("ShoppingListServer.Models.ProfilePictureData", b =>
+                {
+                    b.Property<string>("UserId")
+                        .HasColumnType("text");
+
+                    b.Property<string>("ContentType")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<byte[]>("Data")
+                        .IsRequired()
+                        .HasColumnType("bytea");
+
+                    b.HasKey("UserId");
+
+                    b.ToTable("ProfilePictureData");
+                });
+
             modelBuilder.Entity("ShoppingListServer.Models.ResetPasswordToken", b =>
                 {
                     b.Property<string>("Id")
@@ -372,6 +390,15 @@ namespace ShoppingListServer.Migrations
                     b.Navigation("User");
                 });
 
+            modelBuilder.Entity("ShoppingListServer.Models.ProfilePictureData", b =>
+                {
+                    b.HasOne("ShoppingListServer.Entities.User", null)
+                        .WithOne("ProfilePictureData")
+                        .HasForeignKey("ShoppingListServer.Models.ProfilePictureData", "UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
             modelBuilder.Entity("ShoppingListServer.Models.ResetPasswordToken", b =>
                 {
                     b.HasOne("ShoppingListServer.Entities.User", "User")
@@ -452,6 +479,8 @@ namespace ShoppingListServer.Migrations
                     b.Navigation("EMailVerificationTokens");
 
                     b.Navigation("FcmTokens");
+
+                    b.Navigation("ProfilePictureData");
 
                     b.Navigation("ResetPasswordTokens");
 

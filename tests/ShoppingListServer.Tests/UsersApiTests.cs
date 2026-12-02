@@ -1,10 +1,12 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using ShoppingListServer.Database;
 using ShoppingListServer.Entities;
 using ShoppingListServer.Models;
 using ShoppingListServer.Models.ShoppingData;
-using ShoppingListServer.Services;
 using ShoppingListServer.Tests.Support;
 
 namespace ShoppingListServer.Tests;
@@ -205,15 +207,41 @@ public sealed class UsersApiTests : IClassFixture<TestWebApplicationFactory>
         var unknownLookupResponse = await adminClient.GetAsync($"/users/{Guid.NewGuid():N}");
         Assert.Equal(HttpStatusCode.NotFound, unknownLookupResponse.StatusCode);
 
+        var unknownId = Guid.NewGuid().ToString("N");
+        var unknownInfoResponse = await adminClient.GetAsync($"/users/profile_picture_info/{unknownId}");
+        Assert.Equal(HttpStatusCode.NotFound, unknownInfoResponse.StatusCode);
+
+        var unknownPictureResponse = await adminClient.GetAsync($"/users/profile_picture/{unknownId}");
+        Assert.Equal(HttpStatusCode.NotFound, unknownPictureResponse.StatusCode);
+
+        // The admin bypasses the association check, so a real user without a
+        // picture must still produce 404 rather than an exception response.
+        var noPictureInfoResponse = await adminClient.GetAsync($"/users/profile_picture_info/{other.Id}");
+        Assert.Equal(HttpStatusCode.NotFound, noPictureInfoResponse.StatusCode);
+
+        var noPictureResponse = await adminClient.GetAsync($"/users/profile_picture/{other.Id}");
+        Assert.Equal(HttpStatusCode.NotFound, noPictureResponse.StatusCode);
+
         var pictureBytes = new byte[] { 1, 2, 3, 4, 5 };
         var uploadContent = CreateProfilePictureContent(pictureBytes);
         var uploadResponse = await ownerClient.PostAsync("/users/profile_picture", uploadContent);
         Assert.Equal(HttpStatusCode.OK, uploadResponse.StatusCode);
 
-        var storedPicture = _factory.ObjectStorage.Get(UserService.ProfilePictureKey(owner.Id));
-        Assert.NotNull(storedPicture);
-        Assert.Equal(pictureBytes, storedPicture!.Bytes);
-        Assert.Equal("image/jpeg", storedPicture.ContentType);
+        using (var pictureResponse = await ownerClient.GetAsync($"/users/profile_picture/{owner.Id}"))
+        {
+            Assert.Equal(HttpStatusCode.OK, pictureResponse.StatusCode);
+            Assert.Equal("image/jpeg", pictureResponse.Content.Headers.ContentType?.MediaType);
+            Assert.Equal(pictureBytes, await pictureResponse.Content.ReadAsByteArrayAsync());
+        }
+
+        string pictureInfoId;
+        using (var infoResponse = await ownerClient.GetAsync($"/users/profile_picture_info/{owner.Id}"))
+        {
+            Assert.Equal(HttpStatusCode.OK, infoResponse.StatusCode);
+            using var infoDocument = await infoResponse.Content.ReadJsonDocumentAsync();
+            pictureInfoId = infoDocument.RootElement.GetProperty("id").GetString()
+                ?? throw new InvalidOperationException("Profile picture info has no id.");
+        }
 
         var transformationResponse = await ownerClient.PostAsJsonAsync("/users/profile_picture_transformation", new
         {
@@ -239,7 +267,52 @@ public sealed class UsersApiTests : IClassFixture<TestWebApplicationFactory>
 
         var deletePictureResponse = await ownerClient.DeleteAsync("/users/profile_picture");
         Assert.Equal(HttpStatusCode.OK, deletePictureResponse.StatusCode);
-        Assert.False(_factory.ObjectStorage.Contains(UserService.ProfilePictureKey(owner.Id)));
+        var removedPictureResponse = await ownerClient.GetAsync($"/users/profile_picture/{owner.Id}");
+        Assert.Equal(HttpStatusCode.NotFound, removedPictureResponse.StatusCode);
+        var removedInfoResponse = await ownerClient.GetAsync($"/users/profile_picture_info/{owner.Id}");
+        Assert.Equal(HttpStatusCode.NotFound, removedInfoResponse.StatusCode);
+
+        using (var scope = _factory.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<AppDb>();
+            Assert.Null(db.Set<ImageInfo>().SingleOrDefault(info => info.Id == pictureInfoId));
+        }
+    }
+
+    [Fact]
+    public async Task ProfilePictureWithoutMetadata_StampsTimestamps_AndUserDeletionCascades()
+    {
+        var user = await _factory.CreateUserAsync(UniqueEmail(), "Password123!");
+        using var client = _factory.CreateAuthenticatedClient(user);
+
+        var content = new MultipartFormDataContent();
+        var fileContent = new ByteArrayContent(new byte[] { 9, 8, 7, 6 });
+        fileContent.Headers.ContentType = new MediaTypeHeaderValue("image/png");
+        content.Add(fileContent, "file", "picture.png");
+
+        var uploadResponse = await client.PostAsync("/users/profile_picture", content);
+        Assert.Equal(HttpStatusCode.OK, uploadResponse.StatusCode);
+
+        string pictureInfoId;
+        using (var infoResponse = await client.GetAsync($"/users/profile_picture_info/{user.Id}"))
+        {
+            Assert.Equal(HttpStatusCode.OK, infoResponse.StatusCode);
+            using var infoDocument = await infoResponse.Content.ReadJsonDocumentAsync();
+            var info = infoDocument.RootElement;
+            pictureInfoId = info.GetProperty("id").GetString()
+                ?? throw new InvalidOperationException("Profile picture info has no id.");
+            Assert.True(info.GetProperty("lastChangeImageFileTime").GetDateTime() > new DateTime(2020, 1, 1));
+            Assert.True(info.GetProperty("lastChangeTransformationTime").GetDateTime() > new DateTime(2020, 1, 1));
+        }
+
+        var deleteResponse = await client.DeleteAsync("/users/user");
+        Assert.Equal(HttpStatusCode.OK, deleteResponse.StatusCode);
+
+        using var scope = _factory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDb>();
+        Assert.Null(db.Users.SingleOrDefault(existing => existing.Id == user.Id));
+        Assert.DoesNotContain(db.ProfilePictureData, picture => picture.UserId == user.Id);
+        Assert.Null(db.Set<ImageInfo>().SingleOrDefault(info => info.Id == pictureInfoId));
     }
 
     private static MultipartFormDataContent CreateProfilePictureContent(byte[] pictureBytes)
@@ -313,7 +386,7 @@ public sealed class UsersApiTests : IClassFixture<TestWebApplicationFactory>
         if (expectedStatusCode != HttpStatusCode.OK)
         {
             Assert.Equal(expectedStatusCode, pictureResponse.StatusCode);
-            // Access is denied before a URL is minted: no bearer-less URL may leak.
+            // Access is denied before any image bytes are read or returned.
             Assert.Null(pictureResponse.Headers.Location);
             return;
         }
@@ -327,13 +400,9 @@ public sealed class UsersApiTests : IClassFixture<TestWebApplicationFactory>
             Assert.False(properties.ContainsKey("lazyloader"));
         }
 
-        Assert.Equal(HttpStatusCode.Redirect, pictureResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.OK, pictureResponse.StatusCode);
         Assert.Equal("no-store", pictureResponse.Headers.CacheControl?.ToString());
-        var location = pictureResponse.Headers.Location;
-        Assert.NotNull(location);
-        Assert.Equal(
-            $"{_factory.ObjectStorage.PublicBaseUrl}/{UserService.ProfilePictureKey(userId)}",
-            location!.GetLeftPart(UriPartial.Path));
+        Assert.Equal("image/jpeg", pictureResponse.Content.Headers.ContentType?.MediaType);
     }
 
     private static void AssertSafeUserPayload(JsonElement userElement, bool expectToken)

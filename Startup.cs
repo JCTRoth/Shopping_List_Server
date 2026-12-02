@@ -156,7 +156,12 @@ namespace ShoppingListServer
            });
 
             services.AddMvc().SetCompatibilityVersion(CompatibilityVersion.Version_3_0);
-            services.AddSignalR();
+            var signalRBuilder = services.AddSignalR();
+            var redisConnectionString = Configuration.GetConnectionString("Redis");
+            if (!string.IsNullOrWhiteSpace(redisConnectionString))
+            {
+                signalRBuilder.AddStackExchangeRedis(redisConnectionString);
+            }
 
             // configure DI for application services
             // Scoped services are created once per request.
@@ -170,9 +175,6 @@ namespace ShoppingListServer
             services.AddTransient<IShoppingHub, ShoppingHubService>();
             services.AddTransient<IPushNotificationService, PushNotificationService>();
             services.AddTransient<IAuthenticationService, AuthenticationService>();
-
-            // Stateless binary storage for profile pictures (self-hosted MinIO / S3).
-            services.AddSingleton<IObjectStorage, S3ObjectStorage>();
 
             //_serviceProvider = services.BuildServiceProvider();
 
@@ -348,12 +350,6 @@ namespace ShoppingListServer
                     context.Database.Migrate();
                 }
 
-                // Create the object-storage bucket if it does not exist yet. Failures are logged and
-                // do not stop the API: list operations do not depend on object storage.
-                serviceScope.ServiceProvider.GetRequiredService<IObjectStorage>()
-                    .EnsureBucketAsync()
-                    .GetAwaiter()
-                    .GetResult();
             }
         }
 

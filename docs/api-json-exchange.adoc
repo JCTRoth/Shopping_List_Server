@@ -579,8 +579,8 @@ Content-Type: `multipart/form-data`
 |===
 | Part | Type | Description
 
-| `file` | binary (JPEG) | The profile picture image
-| `jsonString` | string | JSON-encoded <<ImageInfo>> object
+| `file` | binary image | The profile picture image; its content type is stored and returned by the download endpoint
+| `jsonString` | string | Optional JSON-encoded <<ImageInfo>> object; when omitted, the upload timestamps are set automatically
 |===
 
 .ImageInfo JSON
@@ -662,11 +662,16 @@ icon:lock[] Authenticated
 }
 ----
 
+Returns `403` if the caller is not associated with the target user and `404` if the user does not
+exist or has no profile picture.
+
 === `GET /users/profile_picture/\{userId}` -- Download Profile Picture
 
 icon:lock[] Authenticated
 
-Returns raw JPEG binary data with `Content-Type: image/jpeg`. Not a JSON response.
+Returns the stored image bytes directly, with the content type recorded during upload. This is a
+binary response, not JSON. `Cache-Control: no-store` is set. Returns `403` if the caller is not
+associated with the target user and `404` if no profile picture exists.
 
 '''
 
@@ -1400,9 +1405,8 @@ One row per item, ordered by `Position`:
 
 === Profile Pictures
 
-Profile-picture bytes are stored in S3-compatible object storage under
-`profile-pictures/{userId}.jpg`. `GET /Users/profile_picture/{userId}` performs the
-association check and answers `302` with a short-lived pre-signed URL
-(`Cache-Control: no-store`); it no longer returns the bytes itself.
-`ImageInfo` (crop offsets, scale, rotation and change timestamps) stays in the
-database as metadata.
+Profile-picture bytes are stored in PostgreSQL in `ProfilePictureData.Data` (`bytea`), with the
+upload content type in `ProfilePictureData.ContentType`. `GET /Users/profile_picture/{userId}`
+performs the association check and returns the raw image bytes directly with `Cache-Control:
+no-store`; it does not issue a redirect. `ImageInfo` (crop offsets, scale,
+rotation, and change timestamps) remains database metadata.

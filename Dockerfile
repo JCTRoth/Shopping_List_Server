@@ -27,12 +27,9 @@ FROM mcr.microsoft.com/dotnet/aspnet:10.0
 WORKDIR /app
 COPY --from=build-env /app/out .
 
-# The API keeps no user data on disk: shopping lists live in PostgreSQL and
-# profile pictures in S3-compatible object storage (MinIO). The container is
-# therefore stateless and needs no volume.
-
-# Firebase admin credentials (only used when "UseFirebase" is enabled).
-ENV GOOGLE_APPLICATION_CREDENTIALS=/app/auth/cert-files/google-firebase-admin-sdk-key/shoppingnow-1519d-firebase-adminsdk-fqk5x-36c14e1451.json
+# User data, including profile pictures, lives in PostgreSQL. The container
+# itself is stateless and needs no volume. Apple/Firebase credentials are
+# excluded from the build context and must be mounted at runtime when enabled.
 
 # The app listens on port 5678. --urls (command line) wins over UseUrls() in Program.cs.
 EXPOSE 5678

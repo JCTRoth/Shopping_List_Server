@@ -37,8 +37,6 @@ public sealed class TestWebApplicationFactory : WebApplicationFactory<Program>
 
     public FakeResetPasswordService ResetPasswordService => Services.GetRequiredService<FakeResetPasswordService>();
 
-    public FakeObjectStorage ObjectStorage => Services.GetRequiredService<FakeObjectStorage>();
-
     /// <summary>Opens a scope so a test can inspect the database directly.</summary>
     public IServiceScope CreateScope() => Services.CreateScope();
 
@@ -51,13 +49,10 @@ public sealed class TestWebApplicationFactory : WebApplicationFactory<Program>
             {
                 ["UseSQLite"] = "true",
                 ["UseFirebase"] = "false",
+                // Tests must not depend on an external Redis instance. Startup only
+                // registers the SignalR Redis backplane when this is non-empty.
+                ["ConnectionStrings:Redis"] = "",
                 ["AppSettings:Secret"] = JwtSecret,
-                ["AppSettings:ObjectStorage:InternalServiceUrl"] = "http://objects.test",
-                ["AppSettings:ObjectStorage:PublicServiceUrl"] = "https://objects.test",
-                ["AppSettings:ObjectStorage:BucketName"] = "shoppinglist-tests",
-                ["AppSettings:ObjectStorage:AccessKey"] = "test-access-key",
-                ["AppSettings:ObjectStorage:SecretKey"] = "test-secret-key",
-                ["AppSettings:ObjectStorage:PresignExpirySeconds"] = "120",
                 ["AppSettings:NoReplyEMailHost"] = "localhost",
                 ["AppSettings:NoReplyEMailPort"] = "25",
                 ["AppSettings:NoReplyEMailAddress"] = "noreply@example.test",
@@ -97,7 +92,6 @@ public sealed class TestWebApplicationFactory : WebApplicationFactory<Program>
             services.RemoveAll<IPushNotificationService>();
             services.RemoveAll<IUserHub>();
             services.RemoveAll<IShoppingHub>();
-            services.RemoveAll<IObjectStorage>();
 
             services.AddSingleton<IAuthenticationService, FakeAuthenticationService>();
             services.AddSingleton<FakeEMailVerificationService>();
@@ -107,14 +101,11 @@ public sealed class TestWebApplicationFactory : WebApplicationFactory<Program>
             services.AddSingleton<IPushNotificationService, NoOpPushNotificationService>();
             services.AddSingleton<IUserHub, NoOpUserHub>();
             services.AddSingleton<IShoppingHub, NoOpShoppingHub>();
-            services.AddSingleton<FakeObjectStorage>();
-            services.AddSingleton<IObjectStorage>(provider => provider.GetRequiredService<FakeObjectStorage>());
         });
     }
 
     public HttpClient CreateAuthenticatedClient(TestUser user)
     {
-        // Avatar reads answer with a 302 to a pre-signed URL; do not try to follow it.
         var client = CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", CreateToken(user));
         return client;

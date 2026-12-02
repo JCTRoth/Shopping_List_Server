@@ -398,7 +398,9 @@ namespace ShoppingListServer.Controllers
         [HttpPost("profile_picture")]
         public async Task<IActionResult> AddOrUpdateProfilePicture([FromForm] ShoppingListServer.Models.Commands.ProfilePictureUploadRequest request)
         {
-            ImageInfo info = JsonConvert.DeserializeObject<ImageInfo>(request.JsonString);
+            ImageInfo info = string.IsNullOrWhiteSpace(request.JsonString)
+                ? null
+                : JsonConvert.DeserializeObject<ImageInfo>(request.JsonString);
             var currentUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             await _userService.AddOrUpdateProfilePicture(currentUserId, request.File, info);
             return Ok();
@@ -457,27 +459,32 @@ namespace ShoppingListServer.Controllers
             if (!User.IsInRole(Role.Admin) && !_userService.IsAssociatedUser(currentUserId, userId))
                 return Forbid();
 
-            return Ok(_userService.GetProfilePictureInfo(userId));
+            ImageInfo info = _userService.GetProfilePictureInfo(userId);
+            if (info == null)
+                return NotFound();
+
+            return Ok(info);
         }
 
         /// <summary>
-        /// Redirects to a short-lived pre-signed URL for the profile picture of the target user.
-        /// The association check runs before the URL is minted: a pre-signed URL is bearer-less, so
-        /// this endpoint is the only place that decides who may read the picture.
+        /// Returns the profile picture bytes after checking the caller's association with the target user.
         /// </summary>
         /// <param name="userId">target user</param>
-        /// <returns>302 to the object storage URL</returns>
+        /// <returns>The profile picture bytes</returns>
         [Authorize(Roles = Role.User + "," + Role.Admin)]
         [HttpGet("profile_picture/{userId}")]
-        public async Task<IActionResult> GetProfilePicture(string userId)
+        public IActionResult GetProfilePicture(string userId)
         {
             var currentUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             if (!User.IsInRole(Role.Admin) && !_userService.IsAssociatedUser(currentUserId, userId))
                 return Forbid();
 
-            string url = await _userService.GetProfilePictureUrl(userId);
+            var picture = _userService.GetProfilePictureData(userId);
+            if (picture == null)
+                return NotFound();
+
             Response.Headers.CacheControl = "no-store";
-            return Redirect(url);
+            return File(picture.Data, picture.ContentType);
         }
 
         private static string DeserializeStringBody(object jsonBody)

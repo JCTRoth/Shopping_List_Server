@@ -108,11 +108,7 @@ namespace ShoppingListServer.Services.Interfaces
 
         ImageInfo GetProfilePictureInfo(string userId);
 
-        /// <summary>
-        /// Returns a short-lived pre-signed URL for the user's profile picture. The caller is
-        /// responsible for checking that the current user is allowed to see it.
-        /// </summary>
-        Task<string> GetProfilePictureUrl(string userId);
+        ProfilePictureData GetProfilePictureData(string userId);
 
         List<UserPictureLastChangeTimeDTO> GetUserPictureLastChangeTimes(string currentUserId);
     }

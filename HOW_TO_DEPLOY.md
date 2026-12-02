@@ -1,122 +1,101 @@
-# Deploy the ShoppingListServer API
+# Deploy the Shopping List Server API
 
-This project runs on the k3s cluster at `https://api.shopping-now.net`.
+The API is deployed to the k3s cluster at `https://api.shopping-now.net`. The canonical Kubernetes
+configuration is in `k8s/`; deploy it with `scripts/deploy.sh`.
 
-Everything lives in one Kubernetes namespace (`shoppinglist-api`):
+## Architecture
+
+All application resources use the `shoppinglist-api` namespace:
 
 | Resource | Name | Purpose |
-|----------|------|---------|
-| Deployment | `shoppinglist-api` | The ASP.NET Core 10 API (port 5678) |
-| Service | `shoppinglist-api-service` | ClusterIP 80 → pod 5678 |
-| Ingress | `shoppinglist-api-ingress` | Traefik + cert-manager TLS for `api.shopping-now.net` |
-| Deployment | `shoppinglist-api-postgres` | PostgreSQL 16 (2 Gi volume) |
-| Deployment | `shoppinglist-minio` | MinIO object storage for profile pictures (5 Gi volume) |
-| Ingress | `shoppinglist-minio-ingress` | TLS for `media.shopping-now.net` (pre-signed URL host) |
-| Secret | `shoppinglist-api-secrets` | JWT signing key, DB password, SMTP password, storage keys |
-| Secret | `shoppinglist-minio-secrets` | MinIO root credentials (shared with the API) |
+|---|---|---|
+| Deployment | `shoppinglist-api` | ASP.NET Core API, port 5678 |
+| Service | `shoppinglist-api-service` | ClusterIP routing to API pods |
+| Ingress | `shoppinglist-api-ingress` | Traefik ingress and TLS for `api.shopping-now.net` |
+| Deployment | `shoppinglist-api-postgres` | PostgreSQL 16 and persistent application data |
+| Deployment | `shoppinglist-api-redis` | Redis SignalR backplane |
+| Secret | `shoppinglist-api-secrets` | JWT signing key, database password, and SMTP password |
 
-The API has **no PersistentVolumeClaim**: shopping lists are rows in PostgreSQL and profile pictures
-are objects in MinIO, so the pod is stateless and updates roll.
+Profile-picture bytes and relational data are stored in PostgreSQL. API pods have no data volume,
+and Redis contains only ephemeral SignalR backplane messages. The HPA can scale the API to five
+replicas because the replicas share hub messages through Redis.
+
+The old MinIO image store has been retired. The migration clears old image metadata and does not
+copy existing image bytes; users must upload profile pictures again. The deploy script removes old
+MinIO resources in `shoppinglist-api` only after the new API rollout succeeds. It does not remove
+legacy MySQL resources or PVCs in the old `shopping-list` namespace.
 
 ## Prerequisites
 
-- [Docker](https://docs.docker.com/get-docker/) with the buildx plugin
-- [kubectl](https://kubernetes.io/docs/tasks/tools/) with the k3s kubeconfig at `~/.kube/k3s-erp.yaml`
-- A DNS `A` record for `api.shopping-now.net` pointing at the k3s server
-- Logged into `ghcr.io` — you need a GitHub PAT with `read:packages` and `write:packages`:
+- Docker with the buildx plugin
+- `kubectl` configured for the cluster (default: `~/.kube/k3s-erp.yaml`)
+- `openssl` for generating and reading deployment secrets
+- DNS `A` record for `api.shopping-now.net` pointing to the k3s server
+- GHCR credentials with `read:packages` and `write:packages`
 
-  ```bash
-  echo "YOUR_GITHUB_TOKEN" | docker login ghcr.io -u YOUR_GITHUB_USERNAME --password-stdin
-  ```
-
-## Setup
-
-### 1. Configure environment variables
+Log in to GHCR before deploying:
 
 ```bash
-cp .env.example .env.deploy
+echo "YOUR_GITHUB_TOKEN" | docker login ghcr.io -u YOUR_GITHUB_USERNAME --password-stdin
 ```
 
-Edit `.env.deploy`:
+## Configure and deploy
 
-| Variable | Description |
-|----------|-------------|
-| `K3S_SERVER` | SSH target for the k3s server (e.g. `user@your-k3s-server-ip`) |
-| `K3S_SSH_PORT` | SSH port (default: `7878`) |
-| `YOURUSER` | Your GitHub username |
-| `GHCR_TOKEN` | A GitHub PAT with `read:packages` + `write:packages` |
-| `JWT_SECRET`, `DB_PASSWORD`, `MAIL_PASSWORD` | Optional. Leave empty on the first deploy — the script generates the JWT key and DB password, and reuses them from the cluster secret on later deploys |
+Create `.env.deploy` from the example:
 
-> `.env.deploy` holds secrets — keep it out of git (it is already covered by `.gitignore` via the `.env*` pattern if present; otherwise add it).
+```bash
+cp .env.deploy.example .env.deploy
+```
 
-### 2. Deploy
+Set `YOURUSER` and `GHCR_TOKEN`; the image is pushed to
+`ghcr.io/<YOURUSER>/shoppinglist-api` unless `REGISTRY` is set explicitly. The script uses
+`~/.kube/k3s-erp.yaml` by default; set `KUBECONFIG` in your shell if your cluster config is
+elsewhere. `JWT_SECRET` and `DB_PASSWORD` may be left blank on the first deployment; the script
+generates them and reuses the values stored in the Kubernetes secret on subsequent deployments.
+Keep `.env.deploy` private.
+
+Run:
 
 ```bash
 bash scripts/deploy.sh
 ```
 
-The script builds the image for `linux/amd64`, pushes it to ghcr.io, creates the
-namespace, the image-pull secret and the application secret, applies
-`k8s/*.yaml`, waits for PostgreSQL, restarts the API pod so it pulls the new image,
-and prints the status.
+The script builds and pushes a `linux/amd64` image for the requested tag, creates/updates the
+namespace and secrets, applies `k8s/`, points the Deployment at that exact image, waits for
+PostgreSQL and Redis, then rolls out and waits for the API deployment.
+EF Core migrations run automatically when the API starts.
 
-Or, in VS Code: **Terminal → Run Task… → k3s: deploy** (or `k3s: build-push-deploy`).
-
-### Optional secrets for full functionality
-
-Two things live in the app rather than the repo:
-
-- **Apple Sign-In** — put the `.p8` key into the pod (e.g. as its own Secret
-  mounted at `/app/auth/`) and set `AppSettings__AppleSignInKeyId`,
-  `AppSettings__AppleTeamId` and `AppSettings__AppleSignInP8SecretPath` in
-  `k8s/configmap.yaml`.
-- **Push notifications (Firebase)** — set `UseFirebase: "true"` in
-  `k8s/configmap.yaml` and mount the service-account JSON at the path in
-  `GOOGLE_APPLICATION_CREDENTIALS` (`/app/auth/cert-files/...`).
-
-Without them the API still starts and serves every non-Apple, non-push feature.
-
-## Checking status
+## Verify
 
 ```bash
 KUBECONFIG=~/.kube/k3s-erp.yaml kubectl get pods,ingress,svc,certificate -n shoppinglist-api -o wide
 KUBECONFIG=~/.kube/k3s-erp.yaml kubectl logs -n shoppinglist-api -f deploy/shoppinglist-api
 ```
 
-The API is reachable at `https://api.shopping-now.net`. TLS certificate
-provisioning may take 2–5 minutes on the first deploy.
+The API is available at `https://api.shopping-now.net`. TLS certificate provisioning may take a few
+minutes on a first deployment.
 
-> The API applies EF Core migrations on startup. The pod waits for PostgreSQL and MinIO via init
-> containers, and the first start can take a minute while migrations run. `scripts/deploy.sh`
-> generates the MinIO credentials once and reuses them on later deploys.
+## Optional application credentials
 
-## Updating
+- **Apple Sign-In:** mount the `.p8` key from a Kubernetes Secret into the API Deployment at
+  `/app/auth/`, then set the Apple key ID, team ID, and key path in `k8s/configmap.yaml`.
+- **Firebase push notifications:** mount the service-account JSON into the API Deployment, set
+  `GOOGLE_APPLICATION_CREDENTIALS` to that file path in `k8s/configmap.yaml`, and set
+  `UseFirebase: "true"` there as well.
 
-Run `bash scripts/deploy.sh` again — it builds a new image, pushes it, applies
-the manifests and rolls the API pod. Shopping lists survive in PostgreSQL and profile pictures in
-the MinIO volume.
+The API starts without these optional integrations; Apple sign-in and push notifications require
+their respective credentials.
 
 ## Troubleshooting
 
 ```bash
-# Certificate not ready
-kubectl describe certificaterequest -n shoppinglist-api
-kubectl logs -n cert-manager deployment/cert-manager --tail=50
-
-# Pod not starting / image pull issues
 kubectl describe pod -n shoppinglist-api
 kubectl get secret ghcr-secret shoppinglist-api-secrets -n shoppinglist-api
-
-# API errors (DB connection, migrations)
 kubectl logs -n shoppinglist-api deploy/shoppinglist-api
 kubectl logs -n shoppinglist-api deploy/shoppinglist-api-postgres
+kubectl logs -n shoppinglist-api deploy/shoppinglist-api-redis
 ```
 
-Common causes:
-
-- `ImagePullBackOff` → `GHCR_TOKEN` missing `read:packages`, or the image name
-  is not lowercase (`ghcr.io/danielroth1/shoppinglist-api`).
-- API crash-looping with a database error → check the `shoppinglist-api-secrets`
-  secret and that `shoppinglist-api-postgres` is `1/1 Ready`.
-- 404 from Traefik → service selector/targetPort mismatch (`app: shoppinglist-api`,
-  `targetPort: 5678`).
+- `ImagePullBackOff`: check `GHCR_TOKEN` permissions and that the image name is lowercase.
+- API database errors: verify `shoppinglist-api-secrets` and that the PostgreSQL deployment is ready.
+- Ingress 404s: check the service selector and target port against `k8s/deployment.yaml`.
