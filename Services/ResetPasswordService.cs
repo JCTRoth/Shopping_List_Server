@@ -49,13 +49,6 @@ namespace ShoppingListServer.Services
                 return false;
             }
 
-            // Basic anti-spam: do not generate another mail while a fresh token
-            // (less than a minute old) is still valid.
-            if (user.ResetPasswordTokens.Any(token => token.ExpirationTime > DateTime.UtcNow.AddMinutes(14)))
-            {
-                return true;
-            }
-
             ResetPasswordToken resetToken = AddResetPasswordToken(user);
             return await SendResetPasswordEMail(user.Username, email, resetToken.Code);
         }
