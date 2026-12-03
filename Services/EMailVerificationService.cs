@@ -100,12 +100,6 @@ namespace ShoppingListServer.Services
             return token;
         }
 
-        private void RemoveEMailVerificationToken(User user, EMailVerificationToken token)
-        {
-            user.EMailVerificationTokens.Remove(token);
-            _db.SaveChanges();
-        }
-
         public User VerifyEMailUrlCode(string urlCode)
         {
             var tokenQuery = from token in _db.Set<EMailVerificationToken>()
