@@ -1,4 +1,5 @@
-﻿using System.Net.Mail;
+﻿using System.Net;
+using System.Net.Mail;
 using System.Text;
 
 namespace ShoppingListServer.Logic
@@ -92,7 +93,7 @@ namespace ShoppingListServer.Logic
 
         public static string CreateGreeting(string username)
         {
-            return "Hello " + username + ",<br><br>\n";
+            return "Hello " + WebUtility.HtmlEncode(username ?? string.Empty) + ",<br><br>\n";
         }
 
         public static string CreateNoReplyDisclaimer()

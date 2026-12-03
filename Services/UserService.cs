@@ -23,6 +23,20 @@ namespace ShoppingListServer.Services
 {
     public class UserService : IUserService
     {
+        private const long MaxProfilePictureBytes = 5 * 1024 * 1024;
+
+        private static readonly HashSet<string> AllowedProfilePictureContentTypes =
+            new(StringComparer.OrdinalIgnoreCase)
+            {
+                "image/jpeg",
+                "image/png",
+                "image/gif",
+                "image/webp",
+                "image/heic",
+                "image/heif",
+                "image/bmp"
+            };
+
         private readonly AppSettings _appSettings;
         private readonly AppDb _db;
         private readonly IUserHub _userHub;
@@ -58,6 +72,13 @@ namespace ShoppingListServer.Services
 
         private bool AddUser(User new_user, string password, bool isAlternativePassword)
         {
+            if (new_user == null)
+            {
+                throw new BadRequestException(StatusMessages.InvalidRequest);
+            }
+
+            PasswordPolicy.EnsureValid(password);
+
             // Check if the given email is valid (formating / no illegal hosts).
             // The email has to be set (can not be null or empty).
             CheckIfEMailValidException(new_user.EMail);
@@ -126,6 +147,8 @@ namespace ShoppingListServer.Services
 
         public async Task<User> RegisterAppleUser(AppleAccount appleAccount, string password)
         {
+            PasswordPolicy.EnsureValid(password);
+
             // verify access token
             await _authenticationService.AuthenticateAppleWithException(appleAccount);
 
@@ -141,6 +164,8 @@ namespace ShoppingListServer.Services
 
         public async Task<User> RegisterGoogleUser(GoogleUser googleUser, string accessToken, string password)
         {
+            PasswordPolicy.EnsureValid(password);
+
             // verify access token
             await _authenticationService.AuthenticateGoogleWithException(googleUser, accessToken);
 
@@ -156,6 +181,8 @@ namespace ShoppingListServer.Services
 
         public async Task<User> RegisterFacebookUser(FacebookProfile facebookProfile, string accessToken, string password)
         {
+            PasswordPolicy.EnsureValid(password);
+
             // verify access token
             await _authenticationService.AuthenticateFacebookWithException(facebookProfile, accessToken);
 
@@ -174,14 +201,36 @@ namespace ShoppingListServer.Services
         public Result Authenticate(string id, string email, string password)
         {
             Result result = new Result();
-            User user = FindUser(id, email);
 
-            // return null if user not found
-            CheckUserPasswordValidException(user, password);
+            if (string.IsNullOrWhiteSpace(id) && string.IsNullOrWhiteSpace(email))
+            {
+                return result;
+            }
+
+            try
+            {
+                User user = FindUser(id, email);
+                CheckUserPasswordValidException(user, password);
+                return CreateAuthenticatedResult(user);
+            }
+            catch (UserNotFoundException)
+            {
+                // Do not reveal whether the account exists.
+                return result;
+            }
+            catch (PasswordIncorrectException)
+            {
+                return result;
+            }
+        }
+
+        private Result CreateAuthenticatedResult(User user)
+        {
+            Result result = new Result();
 
             // authentication successful so generate jwt token
             var tokenHandler = new JwtSecurityTokenHandler();
-            var key = Encoding.ASCII.GetBytes(_appSettings.Secret);
+            var key = Encoding.UTF8.GetBytes(_appSettings.Secret);
 
             var tokenDescriptor = new SecurityTokenDescriptor
             {
@@ -191,8 +240,7 @@ namespace ShoppingListServer.Services
                     new Claim(ClaimTypes.Email, user.EMail),
                     new Claim(ClaimTypes.Role, user.Role)
                 }),
-                // TODO Expire Token
-                Expires = DateTime.UtcNow.AddDays(99999),
+                Expires = DateTime.UtcNow.AddDays(30),
                 SigningCredentials = new SigningCredentials(new SymmetricSecurityKey(key), SecurityAlgorithms.HmacSha256Signature)
             };
 
@@ -257,6 +305,9 @@ namespace ShoppingListServer.Services
         /// <returns>The found user</returns>
         public User FindUser(User user, bool throwException = true)
         {
+            if (user == null)
+                throw new BadRequestException(StatusMessages.InvalidRequest);
+
             return FindUser(user.Id, user.EMail, throwException);
         }
 
@@ -294,9 +345,16 @@ namespace ShoppingListServer.Services
         // - Color (color can not be set null)
         public bool UpdateUser(string currentUserId, User userUpdate)
         {
-            User currentUser = GetById(currentUserId);
-            // EMail
-            if (currentUser.EMail != userUpdate.EMail)
+            if (userUpdate == null)
+            {
+                throw new BadRequestException(StatusMessages.InvalidRequest);
+            }
+
+            User currentUser = GetById(currentUserId) ?? throw new UserNotFoundException(currentUserId);
+
+            // A partial PATCH leaves EMail out; null means "do not change", not
+            // "replace my address with null".
+            if (!string.IsNullOrEmpty(userUpdate.EMail) && currentUser.EMail != userUpdate.EMail)
             {
                 // Check if the email is set and it's valid (formating / no illegal hosts).
                 CheckIfEMailValidException(userUpdate.EMail);
@@ -327,7 +385,8 @@ namespace ShoppingListServer.Services
 
         public bool UpdateUserPassword(string currentUserId, string password)
         {
-            User currentUser = GetById(currentUserId);
+            PasswordPolicy.EnsureValid(password);
+            User currentUser = GetById(currentUserId) ?? throw new UserNotFoundException(currentUserId);
             AddUserPassword(currentUser, password);
             _db.SaveChanges();
             return true;
@@ -335,7 +394,7 @@ namespace ShoppingListServer.Services
 
         public async Task<bool> RemoveUser(string currentUserId)
         {
-            User currentUser = GetById(currentUserId);
+            User currentUser = GetById(currentUserId) ?? throw new UserNotFoundException(currentUserId);
             currentUser.ContactShareId = null;
             currentUser.FcmTokens.Clear();
             currentUser.AlternativePasswords.Clear();
@@ -370,8 +429,10 @@ namespace ShoppingListServer.Services
 
         public User GetByEMail(string email)
         {
-            User user = _db.Users.FirstOrDefault(x => x.EMail.Equals(email));
-            return user;
+            if (string.IsNullOrWhiteSpace(email))
+                return null;
+
+            return _db.Users.FirstOrDefault(x => x.EMail == email);
         }
 
         public async Task<bool> AddOrUpdateContact(string currentUserId, User targetUser, UserContactType type, bool allowUpdate)
@@ -380,7 +441,7 @@ namespace ShoppingListServer.Services
 
             if (targetUser.Id.Equals(currentUserId))
             {
-                throw new Exception(StatusMessages.CannotAddYourselfAsContact);
+                throw new BadRequestException(StatusMessages.CannotAddYourselfAsContact);
             }
 
             var contactQuery = from c in _db.Set<UserContact>()
@@ -395,7 +456,7 @@ namespace ShoppingListServer.Services
                 }
                 else
                 {
-                    throw new Exception(StatusMessages.ContactAlreadyAdded);
+                    throw new BadRequestException(StatusMessages.ContactAlreadyAdded);
                 }
             }
             else
@@ -440,9 +501,17 @@ namespace ShoppingListServer.Services
 
         public void RegisterFcmToken(string currentUserId, string fcmToken)
         {
+            if (string.IsNullOrWhiteSpace(fcmToken) || fcmToken.Length > 4096)
+            {
+                throw new BadRequestException(StatusMessages.InvalidRequest);
+            }
+
             User user = FindUser(currentUserId, null);
-            user.FcmTokens.Add(new FcmToken() { Token = fcmToken });
-            _db.SaveChanges();
+            if (!user.FcmTokens.Any(token => token.Token == fcmToken))
+            {
+                user.FcmTokens.Add(new FcmToken() { Token = fcmToken });
+                _db.SaveChanges();
+            }
         }
 
         public void UnregisterFcmToken(string currentUserId, string fcmToken)
@@ -460,6 +529,9 @@ namespace ShoppingListServer.Services
         /// <returns>If the password matches</returns>
         private bool IsUserPasswordValid(User user, string password)
         {
+            if (user == null)
+                return false;
+
             if (PasswordAccess.IsPasswordValid(user.Salt, user.PasswordHash, password))
                 return true;
             foreach (PasswordAccess access in user.AlternativePasswords)
@@ -474,7 +546,7 @@ namespace ShoppingListServer.Services
 
         private void CheckUserPasswordValidException(User user, string password)
         {
-            if (!IsUserPasswordValid(user, password))
+            if (user == null || !IsUserPasswordValid(user, password))
                 throw new PasswordIncorrectException(user);
         }
 
@@ -482,6 +554,7 @@ namespace ShoppingListServer.Services
         // Later, user IsUserPasswordValid to check the validity of the password.
         public void AddUserPassword(User user, string password)
         {
+            PasswordPolicy.EnsureValid(password);
             PasswordAccess passwordAccess = PasswordAccess.Generate(password);
             user.Salt = passwordAccess.Salt;
             user.PasswordHash = passwordAccess.PasswordHash;
@@ -489,6 +562,8 @@ namespace ShoppingListServer.Services
 
         private bool AddAlternativeHashedPassword(User user, string password)
         {
+            PasswordPolicy.EnsureValid(password);
+
             // check if password already exists
             //if (IsUserPasswordValid(user, password))
             //{
@@ -537,11 +612,11 @@ namespace ShoppingListServer.Services
             User targetUser = query.FirstOrDefault();
             if (targetUser == null)
             {
-                throw new Exception(StatusMessages.UserNotFound);
+                throw new BadRequestException(StatusMessages.UserNotFound);
             }
             else if (targetUser.ContactShareId.IsExpired())
             {
-                throw new Exception(StatusMessages.ContactLinkExpired);
+                throw new BadRequestException(StatusMessages.ContactLinkExpired);
             }
             else
             {
@@ -561,11 +636,11 @@ namespace ShoppingListServer.Services
             User targetUser = query.FirstOrDefault();
             if (targetUser == null)
             {
-                throw new Exception(StatusMessages.UserNotFound);
+                throw new BadRequestException(StatusMessages.UserNotFound);
             }
             else if (targetUser.ContactShareId.IsExpired())
             {
-                throw new Exception(StatusMessages.ContactLinkExpired);
+                throw new BadRequestException(StatusMessages.ContactLinkExpired);
             }
             return targetUser;
         }
@@ -620,16 +695,35 @@ namespace ShoppingListServer.Services
 
         public async Task<bool> AddOrUpdateProfilePicture(string currentUserId, IFormFile picture, ImageInfo info)
         {
-            if (picture == null || picture.Length == 0)
-                return false;
+            if (picture == null || picture.Length == 0 || picture.Length > MaxProfilePictureBytes)
+            {
+                throw new BadRequestException(StatusMessages.ProfilePictureInvalid);
+            }
+
+            string contentType = (picture.ContentType ?? string.Empty)
+                .Split(';', 2)[0]
+                .Trim()
+                .ToLowerInvariant();
+            if (string.IsNullOrEmpty(contentType))
+            {
+                contentType = "image/jpeg";
+            }
+            if (!AllowedProfilePictureContentTypes.Contains(contentType))
+            {
+                throw new BadRequestException(StatusMessages.ProfilePictureInvalid);
+            }
 
             User user = FindUser(currentUserId, null);
 
-            string contentType = string.IsNullOrWhiteSpace(picture.ContentType) ? "image/jpeg" : picture.ContentType;
             using (var stream = picture.OpenReadStream())
             using (var buffer = new MemoryStream())
             {
                 await stream.CopyToAsync(buffer);
+
+                if (buffer.Length > MaxProfilePictureBytes)
+                {
+                    throw new BadRequestException(StatusMessages.ProfilePictureInvalid);
+                }
 
                 if (user.ProfilePictureData == null)
                 {
@@ -647,16 +741,15 @@ namespace ShoppingListServer.Services
 
             if (info != null)
             {
+                ValidateTransformation(info.X, info.Y, info.Scale, info.Rotation);
                 user.ProfilePictureInfo.ApplyChanges(info);
             }
 
-            // Older clients may upload only the file, and some clients omit the
-            // timestamps. Stamp them so `profile_picture_lastchange` never
-            // reports a year-1 change for a freshly uploaded picture.
-            if (user.ProfilePictureInfo.LastChangeImageFileTime == default)
-                user.ProfilePictureInfo.LastChangeImageFileTime = DateTime.UtcNow;
-            if (user.ProfilePictureInfo.LastChangeTransformationTime == default)
-                user.ProfilePictureInfo.LastChangeTransformationTime = DateTime.UtcNow;
+            // The server owns these timestamps. Clients may omit them (older
+            // clients) or send arbitrary values; neither may spoof freshness.
+            DateTime now = DateTime.UtcNow;
+            user.ProfilePictureInfo.LastChangeImageFileTime = now;
+            user.ProfilePictureInfo.LastChangeTransformationTime = now;
 
             await _db.SaveChangesAsync();
             return true;
@@ -664,11 +757,22 @@ namespace ShoppingListServer.Services
 
         public void UpdateProfilePictureTransformation(string currentUserId, ImageTransformationDTO trans)
         {
+            if (trans == null)
+            {
+                throw new BadRequestException(StatusMessages.InvalidRequest);
+            }
+
+            ValidateTransformation(trans.X, trans.Y, trans.Scale, trans.Rotation);
+
             User user = FindUser(currentUserId, null);
+            if (_db.ProfilePictureData.Find(currentUserId) == null)
+            {
+                throw new BadRequestException(StatusMessages.NoProfilePictureFound);
+            }
 
             // Update database.
             // Only update LastChangeTransformationTime, not LastChangeImageFileTime.
-            DateTime lastChange = DateTime.Now;
+            DateTime lastChange = DateTime.UtcNow;
             if (user.ProfilePictureInfo == null)
             {
                 user.ProfilePictureInfo = new ImageInfo();
@@ -676,6 +780,17 @@ namespace ShoppingListServer.Services
             user.ProfilePictureInfo.ApplyChanges(trans);
             user.ProfilePictureInfo.LastChangeTransformationTime = lastChange;
             _db.SaveChanges();
+        }
+
+        private static void ValidateTransformation(int x, int y, double scale, double rotation)
+        {
+            if (!double.IsFinite(scale) || scale <= 0 || scale > 100
+                || !double.IsFinite(rotation) || Math.Abs(rotation) > 1000
+                || x < -100000 || x > 100000
+                || y < -100000 || y > 100000)
+            {
+                throw new BadRequestException(StatusMessages.ProfilePictureInvalid);
+            }
         }
 
         public async Task<bool> RemoveProfilePicture(string currentUserId)
@@ -767,7 +882,8 @@ namespace ShoppingListServer.Services
         /// <returns></returns>
         public List<UserPictureLastChangeTimeDTO> GetUserPictureLastChangeTimes(string currentUserId)
         {
-            User thisUser = GetById(currentUserId);
+            if (GetById(currentUserId) == null)
+                throw new UserNotFoundException(currentUserId);
 
             // this user
             var thisUserQuery = from u in _db.Set<User>()

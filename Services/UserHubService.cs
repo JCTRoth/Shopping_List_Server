@@ -25,6 +25,9 @@ namespace ShoppingListServer.Services
 
         public async Task SendUserVerified(User user)
         {
+            if (user == null)
+                return;
+
             await _hubContext.Clients.User(user.Id).SendAsync("UserEMailVerified");
         }
 
@@ -34,6 +37,9 @@ namespace ShoppingListServer.Services
         /// <returns></returns>
         public async Task SendContactAdded(string currentUserId, User contactUser)
         {
+            if (string.IsNullOrEmpty(currentUserId))
+                return;
+
             string contactJson = contactUser == null ? "" : JsonConvert.SerializeObject(contactUser.WithoutPassword());
             await _hubContext.Clients.User(currentUserId).SendAsync("ContactAdded", contactJson);
         }

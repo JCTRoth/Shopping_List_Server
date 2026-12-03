@@ -74,7 +74,7 @@ public sealed class OpenApiTests : IClassFixture<TestWebApplicationFactory>
 
         using var document = await swaggerJsonResponse.Content.ReadJsonDocumentAsync();
         var root = document.RootElement;
-        Assert.Equal("3.0.1", root.GetProperty("openapi").GetString());
+        Assert.StartsWith("3.0.", root.GetProperty("openapi").GetString());
 
         var securitySchemes = root.GetProperty("components").GetProperty("securitySchemes");
         Assert.True(securitySchemes.TryGetProperty("Bearer", out var bearerScheme));

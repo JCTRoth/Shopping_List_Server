@@ -62,7 +62,7 @@ namespace ShoppingListServer.Services.Interfaces
 
         // Returns all permissions that are assigned to a list.
         // \return List<Tuple<UserId, ShoppingListPermissionType>>
-        List<Tuple<string, ShoppingListPermissionType>> GetListPermissions(string shoppingListId);
+        List<Tuple<string, ShoppingListPermissionType>> GetListPermissions(string currentUserId, string shoppingListId);
 
         // Returns all list permissions of a certain user. These are all lists that a user can at least read.
         // \return List<Tuple<ShoppingListId, ShoppingListPermissionType>>

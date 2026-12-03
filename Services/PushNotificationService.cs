@@ -1,9 +1,11 @@
 ﻿using FirebaseAdmin.Messaging;
+using Microsoft.Extensions.Configuration;
 using ShoppingListServer.Database;
 using ShoppingListServer.Entities;
 using ShoppingListServer.Models;
 using ShoppingListServer.Models.ShoppingData;
 using ShoppingListServer.Services.Interfaces;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
@@ -12,11 +14,13 @@ namespace ShoppingListServer.Services
 {
     public class PushNotificationService : IPushNotificationService
     {
-        private AppDb _db;
+        private readonly AppDb _db;
+        private readonly bool _useFirebase;
 
-        public PushNotificationService(AppDb db)
+        public PushNotificationService(AppDb db, IConfiguration configuration)
         {
             _db = db;
+            _useFirebase = configuration.GetValue<bool>("UseFirebase");
         }
 
         public async Task SendListAdded(User thisUser, User targetUser, string listId)
@@ -30,9 +34,12 @@ namespace ShoppingListServer.Services
 
         public async Task SendListAdded(User thisUser, string listId, ShoppingListPermissionType permission)
         {
+            if (thisUser == null || !_useFirebase)
+                return;
+
             var fcmTokenLists = from list in _db.Set<ShoppingList>()
                                 join perm in _db.Set<ShoppingListPermission>() on list.SyncId equals perm.ShoppingListId
-                                join user in _db.Set<User>() on thisUser.Id equals user.Id
+                                join user in _db.Set<User>() on perm.UserId equals user.Id
                                 join contact in _db.Set<UserContact>() on new { X1 = user.Id, X2 = list.Owner.Id } equals new { X1 = contact.UserSourceId, X2 = contact.UserTargetId }
                                 into contactGroup
                                 from contact in contactGroup.DefaultIfEmpty()
@@ -57,8 +64,14 @@ namespace ShoppingListServer.Services
         private async Task<List<string>> SendListPushNotification(string username, string listId, List<FcmToken> fcmTokens)
         {
             List<string> responses = new List<string>();
+            if (fcmTokens == null)
+                return responses;
+
             foreach (FcmToken fcmToken in fcmTokens)
             {
+                if (fcmToken == null || string.IsNullOrWhiteSpace(fcmToken.Token))
+                    continue;
+
                 responses.Add(await SendListPushNotification(username, listId, fcmToken));
             }
             return responses;
@@ -66,6 +79,9 @@ namespace ShoppingListServer.Services
 
         private async Task<string> SendListPushNotification(string username, string listId, FcmToken fcmToken)
         {
+            if (!_useFirebase || fcmToken == null || string.IsNullOrWhiteSpace(fcmToken.Token))
+                return null;
+
             string title = "ServiceNow";
             string body = string.Format("{0} shared a list with you", username);
 
@@ -112,8 +128,16 @@ namespace ShoppingListServer.Services
                 Token = fcmToken.Token
             };
 
-            // Send a message to the device corresponding to the provided fcmToken.
-            return await FirebaseAdmin.Messaging.FirebaseMessaging.DefaultInstance.SendAsync(message);
+            // A notification failure must never fail the list mutation that
+            // triggered it. Invalid/expired tokens are reported by Firebase here.
+            try
+            {
+                return await FirebaseAdmin.Messaging.FirebaseMessaging.DefaultInstance.SendAsync(message);
+            }
+            catch (Exception)
+            {
+                return null;
+            }
         }
     }
 }

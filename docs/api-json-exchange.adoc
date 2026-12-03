@@ -22,6 +22,10 @@ All authenticated endpoints require a JWT Bearer token in the `Authorization` he
 Authorization: Bearer <jwt-token>
 ----
 
+Tokens are signed with HS256 and expire after 30 days; expired tokens are rejected with `401
+Unauthorized`. Authentication, registration, verification-resend, and password-reset endpoints are
+limited to 30 requests per minute per client; excess requests receive `429 Too Many Requests`.
+
 For SignalR connections, the token can alternatively be passed as a query parameter:
 
 [source]
@@ -393,7 +397,8 @@ icon:lock[] Authenticated
 "myNewSecurePassword"
 ----
 
-NOTE: The body is a plain JSON string (not an object). The password is hashed server-side using PBKDF2 with SHA-512 and a 16-byte random salt.
+NOTE: The body is a plain JSON string (not an object). Passwords must be 8-256 characters. The
+password is hashed server-side using PBKDF2 with SHA-512 and a 16-byte random salt.
 
 .Response
 `200 OK` with no body.
@@ -579,9 +584,13 @@ Content-Type: `multipart/form-data`
 |===
 | Part | Type | Description
 
-| `file` | binary image | The profile picture image; its content type is stored and returned by the download endpoint
+| `file` | binary image | The profile picture image. Supported types: `image/jpeg`, `image/png`, `image/gif`, `image/webp`, `image/heic`, `image/heif`, `image/bmp`; maximum 5 MiB.
 | `jsonString` | string | Optional JSON-encoded <<ImageInfo>> object; when omitted, the upload timestamps are set automatically
 |===
+
+The server stamps `lastChangeImageFileTime` and `lastChangeTransformationTime` itself; timestamps
+in `jsonString` are ignored. Invalid types, oversized files, or malformed metadata return
+`400 Bad Request`.
 
 .ImageInfo JSON
 [source,json]
@@ -670,8 +679,9 @@ exist or has no profile picture.
 icon:lock[] Authenticated
 
 Returns the stored image bytes directly, with the content type recorded during upload. This is a
-binary response, not JSON. `Cache-Control: no-store` is set. Returns `403` if the caller is not
-associated with the target user and `404` if no profile picture exists.
+binary response, not JSON. `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` are set.
+Returns `403` if the caller is not associated with the target user and `404` if the user does not
+exist or has no profile picture.
 
 '''
 
@@ -1052,7 +1062,8 @@ Returns the list's `syncId` as a plain string.
 
 === `POST /shopping/test_firebase_push_message` -- Test FCM
 
-icon:unlock[] Anonymous
+icon:lock[] Authenticated (Role: Admin). Anonymous callers receive `401`; non-admin users receive
+`403`. The endpoint is intended for operational diagnostics only.
 
 .Request
 [source,json]
@@ -1085,7 +1096,8 @@ icon:unlock[] Anonymous
 ----
 
 .Response
-`200 OK` with no body. Sends a 5-digit code via email.
+`200 OK` with no body. Sends a 6-digit code via email that expires after 15 minutes. The response
+is the same for known and unknown addresses so the endpoint cannot be used to enumerate accounts.
 
 === `POST /rp/codevalid` -- Validate Reset Code
 
@@ -1094,7 +1106,7 @@ icon:unlock[] Anonymous
 .Request
 [source,json]
 ----
-["user@example.com", "12345"]
+["user@example.com", "123456"]
 ----
 
 .Response
@@ -1107,7 +1119,7 @@ icon:unlock[] Anonymous
 .Request
 [source,json]
 ----
-["user@example.com", "12345", "myNewSecurePassword"]
+["user@example.com", "123456", "myNewSecurePassword"]
 ----
 
 .Response

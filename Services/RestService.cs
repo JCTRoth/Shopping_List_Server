@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Net.Http;
-using System.Text;
 using System.Threading.Tasks;
 using ShoppingListServer.Services.Interfaces;
 
@@ -8,25 +7,24 @@ namespace ShoppingListServer.Services
 {
     public class RestService : IRestService
     {
-        private HttpClient Client { get; set; }
-
-        public RestService()
+        // Reuse one client so repeated social sign-ins do not leak sockets.
+        private static readonly HttpClient Client = new HttpClient
         {
-            Client = new HttpClient();
-        }
+            // Social sign-in providers should not be able to hold an API
+            // request open for the default 100 seconds.
+            Timeout = TimeSpan.FromSeconds(10)
+        };
 
         public HttpClient GetClient()
         {
             return Client;
         }
 
-        public async Task<HttpResponseMessage> CreatePostRequest(string uriString, string jsonBody)
+        public async Task<HttpResponseMessage> CreateGetRequest(string uriString)
         {
             try
             {
-                Uri uri = new Uri(uriString);
-                StringContent content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
-                HttpResponseMessage response = await Client.PostAsync(uri, content);
+                HttpResponseMessage response = await Client.GetAsync(new Uri(uriString));
                 if (!response.IsSuccessStatusCode)
                 {
                     response.ReasonPhrase = await response.Content.ReadAsStringAsync();
@@ -35,9 +33,10 @@ namespace ShoppingListServer.Services
             }
             catch (Exception ex)
             {
-                Console.WriteLine("CreatePostRequest {0}", ex.Message);
+                Console.WriteLine("CreateGetRequest {0}", ex.Message);
             }
             return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
         }
+
     }
 }

@@ -12,8 +12,8 @@ namespace ShoppingListServer.Exceptions
         public ResetPasswordCodeMissingException(string email, string code)
             : base(StatusMessages.PasswordResetCodeMissing)
         {
-            email = EMail;
-            code = Code;
+            EMail = email;
+            Code = code;
         }
     }
 }

@@ -398,8 +398,8 @@ bool expired = token.IsExpired();  // ExpirationTime < DateTime.UtcNow
 
 | `Id` | string | PK, `[DatabaseGenerated(Identity)]`
 | `UserId` | string | FK → Users.Id, `[Restrict]` delete
-| `Code` | string | 5-digit numeric code sent via email
-| `ExpirationTime` | DateTime | 30 days from creation
+| `Code` | string | 6-digit numeric code sent via email
+| `ExpirationTime` | DateTime | 15 minutes from creation
 |===
 
 === FcmToken

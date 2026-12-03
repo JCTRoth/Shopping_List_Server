@@ -6,6 +6,6 @@ namespace ShoppingListServer.Services.Interfaces
     public interface IRestService
     {
         HttpClient GetClient();
-        Task<HttpResponseMessage> CreatePostRequest(string uriString, string jsonBody);
+        Task<HttpResponseMessage> CreateGetRequest(string uriString);
     }
 }

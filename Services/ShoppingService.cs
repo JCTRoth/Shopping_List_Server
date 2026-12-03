@@ -133,9 +133,10 @@ namespace ShoppingListServer.Services
                 return false;
             }
 
+            User owner = _userService.GetById(userID) ?? throw new UserNotFoundException(userID);
             list.SyncId = Guid.NewGuid().ToString();
             list.UpdateLastChangeServerTime();
-            list.Owner = _userService.GetById(userID);
+            list.Owner = owner;
             list.Products = ShoppingListContentMapper.BuildProducts(list.ProductList, list.SyncId);
             list.ShoppingListPermissions = new List<ShoppingListPermission>();
             list.ShoppingListPermissions.Add(new ShoppingListPermission()
@@ -149,10 +150,9 @@ namespace ShoppingListServer.Services
             _db.ShoppingLists.Add(list);
             await _db.SaveChangesAsync();
 
-            User user = _userService.GetById(userID);
             ShoppingList created = ShoppingListContentMapper.ToWire(list);
-            await _hubService.SendListAdded(user, created, ShoppingListPermissionType.Read);
-            await _pushNotificationService.SendListAdded(user, list.SyncId, ShoppingListPermissionType.Read);
+            await _hubService.SendListAdded(owner, created, ShoppingListPermissionType.Read);
+            await _pushNotificationService.SendListAdded(owner, list.SyncId, ShoppingListPermissionType.Read);
             return true;
         }
 
@@ -180,7 +180,10 @@ namespace ShoppingListServer.Services
             {
                 ShoppingList updated = LoadShoppingList(list.SyncId);
                 if (updated != null)
-                    await _hubService.SendListUpdated(_userService.GetById(userId), updated, ShoppingListPermissionType.Read);
+                {
+                    User updatedBy = _userService.GetById(userId) ?? throw new UserNotFoundException(userId);
+                    await _hubService.SendListUpdated(updatedBy, updated, ShoppingListPermissionType.Read);
+                }
             }
             return success;
         }
@@ -275,7 +278,7 @@ namespace ShoppingListServer.Services
         public async Task<bool> DeleteAllListsOfUser(string thisUserId, bool deleteForEveryone)
         {
             List<ShoppingListWithPermissionDTO> listsWithPermissions = GetListsWithPermission(thisUserId, ShoppingListPermissionType.Read);
-            User thisUser = _userService.GetById(thisUserId);
+            User thisUser = _userService.GetById(thisUserId) ?? throw new UserNotFoundException(thisUserId);
             bool success = true;
             foreach (ShoppingListWithPermissionDTO listWithPermission in listsWithPermissions)
             {
@@ -324,13 +327,14 @@ namespace ShoppingListServer.Services
 
             if (outcome.Success)
             {
+                User changedBy = _userService.GetById(thisUserId) ?? throw new UserNotFoundException(thisUserId);
                 if (outcome.NameChanged)
                 {
-                    await _hubService.SendItemNameChanged(_userService.GetById(thisUserId), itemNew.Name, itemNameOld, shoppingListId, ShoppingListPermissionType.Read);
+                    await _hubService.SendItemNameChanged(changedBy, itemNew.Name, itemNameOld, shoppingListId, ShoppingListPermissionType.Read);
                 }
                 else
                 {
-                    await _hubService.SendItemAddedOrUpdated(_userService.GetById(thisUserId), itemNew, shoppingListId, ShoppingListPermissionType.Read);
+                    await _hubService.SendItemAddedOrUpdated(changedBy, itemNew, shoppingListId, ShoppingListPermissionType.Read);
                 }
             }
             return outcome.Success;
@@ -411,8 +415,16 @@ namespace ShoppingListServer.Services
         }
 
         // Return List<Tuple<UserId, Permission>>
-        public List<Tuple<string, ShoppingListPermissionType>> GetListPermissions(string shoppingListId)
+        public List<Tuple<string, ShoppingListPermissionType>> GetListPermissions(string currentUserId, string shoppingListId)
         {
+            ShoppingList listEntity = GetShoppingListEntity(shoppingListId);
+            if (listEntity == null)
+                throw new ShoppingListNotFoundException(shoppingListId);
+
+            // Member lists are private. Only users who can read the list may see
+            // which other users have access to it.
+            CheckPermissionWithException(listEntity, currentUserId, ShoppingListPermissionType.Read);
+
             var query = from list in _db.Set<ShoppingList>()
                         join perm in _db.Set<ShoppingListPermission>()
                             on list.SyncId equals perm.ShoppingListId
@@ -491,6 +503,9 @@ namespace ShoppingListServer.Services
         {
             // TODO: actually move a list if the owner is changed with that method
 
+            if (permission == ShoppingListPermissionType.Undefined)
+                throw new BadRequestException(StatusMessages.InvalidRequest);
+
             bool isNewPermission = await WithConcurrencyRetryAsync(async () =>
             {
                 ShoppingList targetList = GetShoppingListEntity(shoppingListId);
@@ -503,9 +518,12 @@ namespace ShoppingListServer.Services
                 if (existingPermission != null)
                 {
                     if (!allowUpdate)
-                        throw new Exception(StatusMessages.ListAlreadyAdded);
+                        throw new BadRequestException(StatusMessages.ListAlreadyAdded);
                     if (!string.IsNullOrEmpty(thisUserId) && checkPermission)
+                    {
                         CheckPermissionWithException(targetList, thisUserId, ShoppingListPermissionType.ModifyPermission);
+                        CheckCanGrantPermission(targetList, thisUserId, permission);
+                    }
                     existingPermission.PermissionType = permission;
                     targetList.UpdateLastChangeServerTime();
                     await _db.SaveChangesAsync();
@@ -513,7 +531,12 @@ namespace ShoppingListServer.Services
                 }
 
                 if (!string.IsNullOrEmpty(thisUserId) && checkPermission)
+                {
                     CheckPermissionWithException(targetList, thisUserId, ShoppingListPermissionType.AddPermission);
+                    // A member may not grant more access than they hold themselves
+                    // (otherwise AddPermission would be a privilege-escalation path).
+                    CheckCanGrantPermission(targetList, thisUserId, permission);
+                }
 
                 targetList.ShoppingListPermissions.Add(new ShoppingListPermission
                 {
@@ -529,10 +552,10 @@ namespace ShoppingListServer.Services
             if (isNewPermission)
             {
                 ShoppingList targetList = LoadShoppingList(shoppingListId);
-                User user = _userService.GetById(thisUserId);
-                User targetUser = _userService.GetById(targetUserId);
+                User user = _userService.GetById(thisUserId) ?? throw new UserNotFoundException(thisUserId);
+                User targetUser = _userService.GetById(targetUserId) ?? throw new UserNotFoundException(targetUserId);
                 await _hubService.SendListPermissionChanged(user, targetUser, shoppingListId, permission);
-                if (user != targetUser) // Only send notificaiton to target user if they haven't added the list themselfs (e.g. via app-link)
+                if (user.Id != targetUser.Id) // Only send a "list added" notification to someone else.
                 {
                     await _hubService.SendListAdded(user, targetUser, targetList);
                     await _pushNotificationService.SendListAdded(user, targetUser, targetList.SyncId);
@@ -641,11 +664,11 @@ namespace ShoppingListServer.Services
             ShoppingList targetList = query.FirstOrDefault();
             if (targetList == null)
             {
-                throw new Exception(StatusMessages.ListNotFound);
+                throw new BadRequestException(StatusMessages.ListNotFound);
             }
             else if (targetList.ShareId.IsExpired())
             {
-                throw new Exception(StatusMessages.ListShareLinkExpired);
+                throw new BadRequestException(StatusMessages.ListShareLinkExpired);
             }
             else
             {
@@ -662,11 +685,11 @@ namespace ShoppingListServer.Services
             ShoppingList targetList = query.FirstOrDefault();
             if (targetList == null)
             {
-                throw new Exception(StatusMessages.ListNotFound);
+                throw new BadRequestException(StatusMessages.ListNotFound);
             }
             else if (targetList.ShareId.IsExpired())
             {
-                throw new Exception(StatusMessages.ListShareLinkExpired);
+                throw new BadRequestException(StatusMessages.ListShareLinkExpired);
             }
             return targetList;
         }
@@ -711,6 +734,16 @@ namespace ShoppingListServer.Services
                 throw new NoShoppingListPermissionException(permission, expectedPermission);
         }
 
+        private void CheckCanGrantPermission(ShoppingList list, string userId, ShoppingListPermissionType requestedPermission)
+        {
+            ShoppingListPermission callerPermission = GetPermission(list, userId);
+            if (callerPermission == null ||
+                (requestedPermission & callerPermission.PermissionType) != requestedPermission)
+            {
+                throw new NoShoppingListPermissionException(callerPermission, requestedPermission);
+            }
+        }
+
         private bool CheckIfListBlocked(string userId, string listOwnerId)
         {
             var blockedQuery = from userContact in _db.Set<UserContact>()
@@ -725,7 +758,7 @@ namespace ShoppingListServer.Services
         {
             bool isBlocked = CheckIfListBlocked(userId, listOwnerId);
             if (isBlocked)
-                throw new Exception(StatusMessages.ListIsOwnedByBlockedUser);
+                throw new BadRequestException(StatusMessages.ListIsOwnedByBlockedUser);
         }
 
         // Loads the given shopping list with all of its items from the database and projects it to

@@ -1,6 +1,7 @@
 ﻿using System;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.RateLimiting;
 using ShoppingListServer.Entities;
 using Newtonsoft.Json;
 using ShoppingListServer.Models;
@@ -49,9 +50,13 @@ namespace ShoppingListServer.Controllers
         }
 
         [AllowAnonymous]
+        [EnableRateLimiting("auth")]
         [HttpPost("authenticate")]
         public IActionResult Authenticate([FromBody]Authenticate model)
         {
+            if (model == null || (string.IsNullOrWhiteSpace(model.Id) && string.IsNullOrWhiteSpace(model.Email)))
+                return BadRequest(new { message = "Id or password is incorrect" });
+
             Result user = _userService.Authenticate(model.Id, model.Email, model.Password);
 
             if (user.WasFound == false)
@@ -62,10 +67,16 @@ namespace ShoppingListServer.Controllers
 
         // Used to register users with id only or full users
         [AllowAnonymous]
+        [EnableRateLimiting("auth")]
         [HttpPost("register")]
         public async Task<IActionResult> Register([FromBody] object user_json_object)
         {
-            RegisterRequest registerRequest = JsonConvert.DeserializeObject<RegisterRequest>(user_json_object.ToString());
+            RegisterRequest registerRequest = RequestJson.Deserialize<RegisterRequest>(user_json_object);
+            if (string.IsNullOrWhiteSpace(registerRequest.EMail)
+                || string.IsNullOrWhiteSpace(registerRequest.Password))
+            {
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+            }
 
             User new_user = new User
             {
@@ -89,10 +100,14 @@ namespace ShoppingListServer.Controllers
         }
 
         [AllowAnonymous]
+        [EnableRateLimiting("auth")]
         [HttpPost("register_apple")]
         public async Task<IActionResult> RegisterApple([FromBody] object json)
         {
-            Tuple<AppleAccount, string> tuple = JsonConvert.DeserializeObject<Tuple<AppleAccount, string>>(json.ToString());
+            Tuple<AppleAccount, string> tuple = RequestJson.Deserialize<Tuple<AppleAccount, string>>(json);
+            if (tuple?.Item1 == null || string.IsNullOrWhiteSpace(tuple.Item2))
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+
             AppleAccount appleAccount = tuple.Item1;
             string password = tuple.Item2;
             User user = await _userService.RegisterAppleUser(appleAccount, password);
@@ -104,10 +119,18 @@ namespace ShoppingListServer.Controllers
         }
 
         [AllowAnonymous]
+        [EnableRateLimiting("auth")]
         [HttpPost("register_google")]
         public async Task<IActionResult> RegisterGoogle([FromBody] object json)
         {
-            Tuple<GoogleUser, string, string> tuple = JsonConvert.DeserializeObject<Tuple<GoogleUser, string, string>>(json.ToString());
+            Tuple<GoogleUser, string, string> tuple = RequestJson.Deserialize<Tuple<GoogleUser, string, string>>(json);
+            if (tuple?.Item1 == null
+                || string.IsNullOrWhiteSpace(tuple.Item2)
+                || string.IsNullOrWhiteSpace(tuple.Item3))
+            {
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+            }
+
             GoogleUser googleUser = tuple.Item1;
             string accessToken = tuple.Item2;
             string password = tuple.Item3;
@@ -121,10 +144,18 @@ namespace ShoppingListServer.Controllers
         }
 
         [AllowAnonymous]
+        [EnableRateLimiting("auth")]
         [HttpPost("register_facebook")]
         public async Task<IActionResult> RegisterFacebook([FromBody] object json)
         {
-            Tuple<FacebookProfile, string, string> tuple = JsonConvert.DeserializeObject<Tuple<FacebookProfile, string, string>>(json.ToString());
+            Tuple<FacebookProfile, string, string> tuple = RequestJson.Deserialize<Tuple<FacebookProfile, string, string>>(json);
+            if (tuple?.Item1 == null
+                || string.IsNullOrWhiteSpace(tuple.Item2)
+                || string.IsNullOrWhiteSpace(tuple.Item3))
+            {
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+            }
+
             FacebookProfile facebookProfile = tuple.Item1;
             string accessToken = tuple.Item2;
             string password = tuple.Item3;
@@ -169,7 +200,7 @@ namespace ShoppingListServer.Controllers
         [HttpPatch("user")]
         public IActionResult UpdateUser([FromBody] object jsonBody)
         {
-            User userUpdate = JsonConvert.DeserializeObject<User>(jsonBody.ToString());
+            User userUpdate = RequestJson.Deserialize<User>(jsonBody);
             string currentUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             bool success = _userService.UpdateUser(currentUserId, userUpdate);
             if (success)
@@ -208,7 +239,10 @@ namespace ShoppingListServer.Controllers
         [HttpPatch("password")]
         public IActionResult UpdatePassword([FromBody] object jsonBody)
         {
-            string passwordUpdate = DeserializeStringBody(jsonBody);
+            string passwordUpdate = RequestJson.DeserializeString(jsonBody);
+            if (string.IsNullOrWhiteSpace(passwordUpdate))
+                return BadRequest(new { message = StatusMessages.PasswordInvalid });
+
             string currentUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             bool success = _userService.UpdateUserPassword(currentUserId, passwordUpdate);
             if (success)
@@ -265,7 +299,14 @@ namespace ShoppingListServer.Controllers
         [HttpPost("contact")]
         public async Task<IActionResult> AddContact([FromBody] object jsonBody)
         {
-            UserContactDTO contact = JsonConvert.DeserializeObject<UserContactDTO>(jsonBody.ToString());
+            UserContactDTO contact = RequestJson.Deserialize<UserContactDTO>(jsonBody);
+            if (contact?.User == null
+                || !Enum.IsDefined(typeof(UserContactType), contact.Type)
+                || (string.IsNullOrWhiteSpace(contact.User.Id) && string.IsNullOrWhiteSpace(contact.User.EMail)))
+            {
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+            }
+
             await _userService.AddOrUpdateContact(User.FindFirstValue(ClaimTypes.NameIdentifier), contact.User, contact.Type, false);
             return Ok();
         }
@@ -273,7 +314,14 @@ namespace ShoppingListServer.Controllers
         [HttpPatch("contact")]
         public async Task<IActionResult> UpdateContact([FromBody] object jsonBody)
         {
-            UserContactDTO contact = JsonConvert.DeserializeObject<UserContactDTO>(jsonBody.ToString());
+            UserContactDTO contact = RequestJson.Deserialize<UserContactDTO>(jsonBody);
+            if (contact?.User == null
+                || !Enum.IsDefined(typeof(UserContactType), contact.Type)
+                || (string.IsNullOrWhiteSpace(contact.User.Id) && string.IsNullOrWhiteSpace(contact.User.EMail)))
+            {
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+            }
+
             await _userService.AddOrUpdateContact(User.FindFirstValue(ClaimTypes.NameIdentifier), contact.User, contact.Type, true);
             return Ok();
         }
@@ -335,7 +383,10 @@ namespace ShoppingListServer.Controllers
         [HttpPost("contact_share_id")]
         public async Task<IActionResult> AddContactByShareId([FromBody] object jsonBody)
         {
-            Tuple<string> contactShareId = JsonConvert.DeserializeObject<Tuple<string>>(jsonBody.ToString());
+            Tuple<string> contactShareId = RequestJson.Deserialize<Tuple<string>>(jsonBody);
+            if (string.IsNullOrWhiteSpace(contactShareId.Item1))
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+
             var currentUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             User targetUser = await _userService.AddUserFromContactShareId(currentUserId, contactShareId.Item1);
             return Ok(targetUser.ToUserResponse());
@@ -374,7 +425,10 @@ namespace ShoppingListServer.Controllers
         [HttpPost("register_fcm_token")]
         public IActionResult RegisterFcmToken([FromBody] object jsonBody)
         {
-            Tuple<string> fcmToken = JsonConvert.DeserializeObject<Tuple<string>>(jsonBody.ToString());
+            Tuple<string> fcmToken = RequestJson.Deserialize<Tuple<string>>(jsonBody);
+            if (string.IsNullOrWhiteSpace(fcmToken.Item1))
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+
             var currentUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             _userService.RegisterFcmToken(currentUserId, fcmToken.Item1);
             return Ok();
@@ -383,7 +437,10 @@ namespace ShoppingListServer.Controllers
         [HttpPost("unregister_fcm_token")]
         public IActionResult UnregisterFcmToken([FromBody] object jsonBody)
         {
-            Tuple<string> fcmToken = JsonConvert.DeserializeObject<Tuple<string>>(jsonBody.ToString());
+            Tuple<string> fcmToken = RequestJson.Deserialize<Tuple<string>>(jsonBody);
+            if (string.IsNullOrWhiteSpace(fcmToken.Item1))
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+
             var currentUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             _userService.UnregisterFcmToken(currentUserId, fcmToken.Item1);
             return Ok();
@@ -395,14 +452,31 @@ namespace ShoppingListServer.Controllers
         /// <param name="form">The image file and the <c>ImageInfo</c> JSON.</param>
         /// <returns></returns>
         [Consumes("multipart/form-data")]
+        [RequestFormLimits(MultipartBodyLengthLimit = 6 * 1024 * 1024)]
         [HttpPost("profile_picture")]
         public async Task<IActionResult> AddOrUpdateProfilePicture([FromForm] ShoppingListServer.Models.Commands.ProfilePictureUploadRequest request)
         {
-            ImageInfo info = string.IsNullOrWhiteSpace(request.JsonString)
-                ? null
-                : JsonConvert.DeserializeObject<ImageInfo>(request.JsonString);
+            if (request?.File == null || request.File.Length == 0)
+                return BadRequest(new { message = StatusMessages.ProfilePictureInvalid });
+
+            ImageInfo info = null;
+            if (!string.IsNullOrWhiteSpace(request.JsonString))
+            {
+                try
+                {
+                    info = JsonConvert.DeserializeObject<ImageInfo>(request.JsonString);
+                }
+                catch (JsonException)
+                {
+                    return BadRequest(new { message = StatusMessages.ProfilePictureInvalid });
+                }
+            }
+
             var currentUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
-            await _userService.AddOrUpdateProfilePicture(currentUserId, request.File, info);
+            bool saved = await _userService.AddOrUpdateProfilePicture(currentUserId, request.File, info);
+            if (!saved)
+                return BadRequest(new { message = StatusMessages.ProfilePictureInvalid });
+
             return Ok();
         }
 
@@ -414,7 +488,7 @@ namespace ShoppingListServer.Controllers
         [HttpPost("profile_picture_transformation")]
         public IActionResult UpdateProfilePictureTransformation([FromBody] object jsonBody)
         {
-            ImageTransformationDTO transformation = JsonConvert.DeserializeObject<ImageTransformationDTO>(jsonBody.ToString());
+            ImageTransformationDTO transformation = RequestJson.Deserialize<ImageTransformationDTO>(jsonBody);
             var currentUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             _userService.UpdateProfilePictureTransformation(currentUserId, transformation);
             return Ok();
@@ -455,6 +529,9 @@ namespace ShoppingListServer.Controllers
         [HttpGet("profile_picture_info/{userId}")]
         public IActionResult GetProfilePictureInfo(string userId)
         {
+            if (_userService.GetById(userId) == null)
+                return NotFound();
+
             var currentUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             if (!User.IsInRole(Role.Admin) && !_userService.IsAssociatedUser(currentUserId, userId))
                 return Forbid();
@@ -475,6 +552,9 @@ namespace ShoppingListServer.Controllers
         [HttpGet("profile_picture/{userId}")]
         public IActionResult GetProfilePicture(string userId)
         {
+            if (_userService.GetById(userId) == null)
+                return NotFound();
+
             var currentUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             if (!User.IsInRole(Role.Admin) && !_userService.IsAssociatedUser(currentUserId, userId))
                 return Forbid();
@@ -484,23 +564,8 @@ namespace ShoppingListServer.Controllers
                 return NotFound();
 
             Response.Headers.CacheControl = "no-store";
+            Response.Headers["X-Content-Type-Options"] = "nosniff";
             return File(picture.Data, picture.ContentType);
-        }
-
-        private static string DeserializeStringBody(object jsonBody)
-        {
-            if (jsonBody is string text)
-                return text;
-
-            if (jsonBody is System.Text.Json.JsonElement jsonElement)
-            {
-                if (jsonElement.ValueKind == System.Text.Json.JsonValueKind.String)
-                    return jsonElement.GetString();
-
-                return JsonConvert.DeserializeObject<string>(jsonElement.GetRawText());
-            }
-
-            return JsonConvert.DeserializeObject<string>(jsonBody?.ToString());
         }
 
     }

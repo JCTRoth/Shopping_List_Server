@@ -1,5 +1,6 @@
 ﻿using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using ShoppingListServer.Entities;
 using ShoppingListServer.Models;
 using ShoppingListServer.Services.Interfaces;
@@ -30,6 +31,7 @@ namespace ShoppingListServer.Controllers
         /// <see cref="StatusMessages.UserIsAlreadyVerified"/>
         /// <see cref="StatusMessages.UserHasNoEMailAddress"/>
         /// </summary>
+        [EnableRateLimiting("auth")]
         [HttpPost("resendVerificationEMail")]
         public async Task<IActionResult> ResendVerificationEMail()
         {
@@ -61,9 +63,10 @@ namespace ShoppingListServer.Controllers
                     return base.Content("<div>Oops, something went wrong :(</div>", "text/html");
                 }
             }
-            catch (Exception e)
+            catch (Exception)
             {
-                return base.Content("<div>Something went wrong: " + e.Message + "</div>", "text/html");
+                // Never echo exception details into a browser-rendered page.
+                return base.Content("<div>Oops, something went wrong :(</div>", "text/html");
             }
         }
     }

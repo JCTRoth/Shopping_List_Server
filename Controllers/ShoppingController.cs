@@ -1,10 +1,10 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Security.Claims;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Authorization;
-using Newtonsoft.Json;
 using ShoppingListServer.Entities;
 using ShoppingListServer.Helpers;
 using ShoppingListServer.Models;
@@ -85,7 +85,10 @@ namespace ShoppingListServer.Controllers
         [HttpPost("list")]
         public async Task<IActionResult> AddList([FromBody] object shoppingList_json_object)
         {
-            ShoppingList new_list_item = JsonConvert.DeserializeObject<ShoppingList>(shoppingList_json_object.ToString());
+            ShoppingList new_list_item = RequestJson.Deserialize<ShoppingList>(shoppingList_json_object);
+            if (string.IsNullOrWhiteSpace(new_list_item.Name) || HasInvalidProductName(new_list_item))
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+
             bool added = await _shoppingService.AddList(new_list_item, User.FindFirstValue(ClaimTypes.NameIdentifier));
 
             if (added)
@@ -113,7 +116,10 @@ namespace ShoppingListServer.Controllers
         [HttpPatch("list")]
         public async Task<IActionResult> UpdateList([FromBody] object listJson)
         {
-            ShoppingList listIn = JsonConvert.DeserializeObject<ShoppingList>(listJson.ToString());
+            ShoppingList listIn = RequestJson.Deserialize<ShoppingList>(listJson);
+            if (string.IsNullOrWhiteSpace(listIn.SyncId) || HasInvalidProductName(listIn))
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+
             bool success = await _shoppingService.UpdateList(listIn, User.FindFirstValue(ClaimTypes.NameIdentifier));
             if (success)
                 return Ok();
@@ -125,7 +131,14 @@ namespace ShoppingListServer.Controllers
         [HttpPatch("item")]
         public async Task<IActionResult> Update_Item_In_List([FromBody] object update_request_json)
         {
-            Update_Item updatelist_command = JsonConvert.DeserializeObject<Update_Item>(update_request_json.ToString());
+            Update_Item updatelist_command = RequestJson.Deserialize<Update_Item>(update_request_json);
+            if (string.IsNullOrWhiteSpace(updatelist_command.ShoppingListId)
+                || string.IsNullOrWhiteSpace(updatelist_command.OldItemName)
+                || string.IsNullOrWhiteSpace(updatelist_command.NewItem?.Name))
+            {
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+            }
+
             bool ok = await _shoppingService.Update_Item_In_List(
                 updatelist_command.OldItemName,
                 updatelist_command.NewItem,
@@ -141,7 +154,10 @@ namespace ShoppingListServer.Controllers
         [HttpPatch("listproperty")]
         public async Task<IActionResult> ChangeListProperty([FromBody] object jsonBody)
         {
-            Tuple<string, string, string> propertyTuple = JsonConvert.DeserializeObject<Tuple<string, string, string>>(jsonBody.ToString());
+            Tuple<string, string, string> propertyTuple = RequestJson.Deserialize<Tuple<string, string, string>>(jsonBody);
+            if (string.IsNullOrWhiteSpace(propertyTuple.Item1) || string.IsNullOrWhiteSpace(propertyTuple.Item2))
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+
             bool ok = await _shoppingService.UpdateListProperty(propertyTuple.Item1, User.FindFirstValue(ClaimTypes.NameIdentifier), propertyTuple.Item2, propertyTuple.Item3);
 
             if (ok)
@@ -154,7 +170,13 @@ namespace ShoppingListServer.Controllers
         [HttpDelete("item")]
         public async Task<IActionResult> Remove_Item_In_List([FromBody] object update_request_json)
         {
-            Remove_Item removeitem_command = JsonConvert.DeserializeObject<Remove_Item>(update_request_json.ToString());
+            Remove_Item removeitem_command = RequestJson.Deserialize<Remove_Item>(update_request_json);
+            if (string.IsNullOrWhiteSpace(removeitem_command.ShoppingListId)
+                || string.IsNullOrWhiteSpace(removeitem_command.ItemName))
+            {
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+            }
+
             bool ok = await _shoppingService.Remove_Item_In_List(
                 removeitem_command.ItemName,
                 User.FindFirstValue(ClaimTypes.NameIdentifier),
@@ -170,7 +192,13 @@ namespace ShoppingListServer.Controllers
         [HttpPatch("product")]
         public async Task<IActionResult> Update_Product_In_List([FromBody] object update_request_json)
         {
-            Update_Product updatelist_command = JsonConvert.DeserializeObject<Update_Product>(update_request_json.ToString());
+            Update_Product updatelist_command = RequestJson.Deserialize<Update_Product>(update_request_json);
+            if (string.IsNullOrWhiteSpace(updatelist_command.ShoppingListId)
+                || string.IsNullOrWhiteSpace(updatelist_command.NewProduct?.Item?.Name))
+            {
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+            }
+
             bool ok = await _shoppingService.Add_Or_Update_Product_In_List(
                 updatelist_command.NewProduct,
                 User.FindFirstValue(ClaimTypes.NameIdentifier),
@@ -189,13 +217,17 @@ namespace ShoppingListServer.Controllers
         public IActionResult GetListPermissions(string listId)
         {
             string userID = User.FindFirstValue(ClaimTypes.NameIdentifier);
-            List<Tuple<string, ShoppingListPermissionType>> userPermissions = _shoppingService.GetListPermissions(listId);
+            List<Tuple<string, ShoppingListPermissionType>> userPermissions = _shoppingService.GetListPermissions(userID, listId);
             if (userPermissions != null)
             {
                 List<ListPermissionResponseDto> permissions = new List<ListPermissionResponseDto>();
                 foreach (Tuple<string, ShoppingListPermissionType> tuple in userPermissions)
                 {
-                    permissions.Add(new ListPermissionResponseDto(_userService.GetById(tuple.Item1).ToUserResponse(), tuple.Item2.ToString()));
+                    User permissionUser = _userService.GetById(tuple.Item1);
+                    if (permissionUser != null)
+                    {
+                        permissions.Add(new ListPermissionResponseDto(permissionUser.ToUserResponse(), tuple.Item2.ToString()));
+                    }
                 }
                 return Ok(permissions);
             }
@@ -254,8 +286,13 @@ namespace ShoppingListServer.Controllers
         [HttpPut("listpermission")]
         public async Task<IActionResult> AddOrUpdateListPermission([FromBody] object listPermission)
         {
-            Tuple<string, string, string> tupel =
-                JsonConvert.DeserializeObject<Tuple<string, string, string>>(listPermission.ToString());
+            Tuple<string, string, string> tupel = RequestJson.Deserialize<Tuple<string, string, string>>(listPermission);
+            if (string.IsNullOrWhiteSpace(tupel.Item1)
+                || string.IsNullOrWhiteSpace(tupel.Item2)
+                || string.IsNullOrWhiteSpace(tupel.Item3))
+            {
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+            }
 
             string thisUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             string targetUserId = tupel.Item1;
@@ -263,8 +300,12 @@ namespace ShoppingListServer.Controllers
             if (user != null)
             {
                 string shoppingListId = tupel.Item2;
-                ShoppingListPermissionType permission =
-                    (ShoppingListPermissionType)Enum.Parse(typeof(ShoppingListPermissionType), tupel.Item3, true);
+                if (!Enum.TryParse(tupel.Item3, true, out ShoppingListPermissionType permission)
+                    || !Enum.IsDefined(typeof(ShoppingListPermissionType), permission)
+                    || permission == ShoppingListPermissionType.Undefined)
+                {
+                    return BadRequest(new { message = StatusMessages.InvalidRequest });
+                }
 
                 bool success = await _shoppingService.AddOrUpdateListPermission(thisUserId, targetUserId, shoppingListId, permission, true, true);
                 if (success)
@@ -318,7 +359,10 @@ namespace ShoppingListServer.Controllers
         [HttpPost("list_share_id")]
         public async Task<IActionResult> AddListByShareId([FromBody] object jsonBody)
         {
-            Tuple<string> listShareId = JsonConvert.DeserializeObject<Tuple<string>>(jsonBody.ToString());
+            Tuple<string> listShareId = RequestJson.Deserialize<Tuple<string>>(jsonBody);
+            if (string.IsNullOrWhiteSpace(listShareId.Item1))
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+
             var currentUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
             ShoppingList listEntity = await _shoppingService.AddListFromListShareId(currentUserId, listShareId.Item1);
             return Content(listEntity.SyncId, "text/plain");
@@ -349,11 +393,14 @@ namespace ShoppingListServer.Controllers
         /// </summary>
         /// <param name="registrationToken">This registration token comes from the client FCM SDKs.</param>
         /// <returns></returns>
-        [AllowAnonymous]
+        [Authorize(Roles = Role.Admin)]
         [HttpPost("test_firebase_push_message")]
         public async Task<IActionResult> TestFirebasePushMessage([FromBody] object jsonBody)
         {
-            Tuple<string, string> tuple = JsonConvert.DeserializeObject<Tuple<string, string>>(jsonBody.ToString());
+            Tuple<string, string> tuple = RequestJson.Deserialize<Tuple<string, string>>(jsonBody);
+            if (string.IsNullOrWhiteSpace(tuple.Item1))
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+
             string registrationToken = tuple.Item1;
             string body = tuple.Item2;
             // See documentation on defining a message payload.
@@ -374,6 +421,11 @@ namespace ShoppingListServer.Controllers
             // Response is a message ID string.
             Console.WriteLine("Successfully sent message: " + response);
             return Ok();
+        }
+
+        private static bool HasInvalidProductName(ShoppingList list)
+        {
+            return list.ProductList?.Any(product => string.IsNullOrWhiteSpace(product?.Item?.Name)) == true;
         }
 
     }

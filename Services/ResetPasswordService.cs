@@ -36,9 +36,28 @@ namespace ShoppingListServer.Services
 
         public async Task<bool> SendResetPasswordEMailAndAddToken(string email)
         {
+            if (string.IsNullOrWhiteSpace(email) || email.Length > 320)
+            {
+                return false;
+            }
+
             User user = _db.FindUser_EMail(email);
-            ResetPasswordToken token = AddResetPasswordToken(email);
-            return await SendResetPasswordEMail(user.Username, email, token.Code);
+            // Unknown addresses produce the same response as known ones, so the
+            // endpoint cannot be used to enumerate registered accounts.
+            if (user == null)
+            {
+                return false;
+            }
+
+            // Basic anti-spam: do not generate another mail while a fresh token
+            // (less than a minute old) is still valid.
+            if (user.ResetPasswordTokens.Any(token => token.ExpirationTime > DateTime.UtcNow.AddMinutes(14)))
+            {
+                return true;
+            }
+
+            ResetPasswordToken resetToken = AddResetPasswordToken(user);
+            return await SendResetPasswordEMail(user.Username, email, resetToken.Code);
         }
 
         /// <summary>
@@ -49,10 +68,11 @@ namespace ShoppingListServer.Services
         /// <returns></returns>
         private async Task<bool> SendResetPasswordEMail(string username, string targetEMail, string code)
         {
-            SmtpClient client = new SmtpClient();
+            using SmtpClient client = new SmtpClient();
             client.Host = _appSettings.NoReplyEMailHost;
             client.Port = _appSettings.NoReplyEMailPort;
             client.EnableSsl = true;
+            client.Timeout = 10000;
             client.Credentials = new NetworkCredential(_appSettings.NoReplyEMailAddress, _appSettings.NoReplyEMailPassword);
 
             string link = "https://shopping-now.net/users/rp/" + code;
@@ -83,16 +103,14 @@ namespace ShoppingListServer.Services
         }
 
         /// <summary>
-        /// Adds a reset password token for the given user that expires in 30 days.
+        /// Adds a reset password token for the given user that expires after 15 minutes.
         /// </summary>
-        /// <exception cref="UserNotFoundException">If the user could not be found.</exception>
-        private ResetPasswordToken AddResetPasswordToken(string email)
+        private ResetPasswordToken AddResetPasswordToken(User user)
         {
-            User user = _userService.FindUser(null, email);
-            int rndNumber = RandomNumberGenerator.GetInt32(0, 99999);
-            string code = string.Format("{0:00000}", rndNumber);
+            int rndNumber = RandomNumberGenerator.GetInt32(0, 1_000_000);
+            string code = string.Format("{0:000000}", rndNumber);
             ResetPasswordToken token = new ResetPasswordToken(
-                user, code, DateTime.UtcNow.AddDays(30));
+                user, code, DateTime.UtcNow.AddMinutes(15));
             user.ResetPasswordTokens.Add(token);
             token.UserId = user.Id;
             token.User = user;
@@ -102,13 +120,15 @@ namespace ShoppingListServer.Services
 
         public bool CheckIfCodeExistsWithException(string email, string code)
         {
-            if (!CheckIfCodeExists(email, code))
+            if (string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(code))
                 throw new ResetPasswordCodeMissingException(email, code);
-            var tokenQuery = from token in _db.Set<ResetPasswordToken>()
-                             where token.User.EMail.Equals(email) &&
-                             token.Code.Equals(code)
-                             select token;
-            return tokenQuery.Any();
+
+            ResetPasswordToken token = FindToken(email, code);
+            if (token == null)
+                throw new ResetPasswordCodeMissingException(email, code);
+            if (DateTime.UtcNow > token.ExpirationTime)
+                throw new BadRequestException(StatusMessages.PasswordResetCodeExpired);
+            return true;
         }
 
         /// <summary>
@@ -120,32 +140,32 @@ namespace ShoppingListServer.Services
         /// </summary>
         /// <param name="email"></param>
         /// <param name="code"></param>
-        private bool CheckIfCodeExists(string email, string code)
+        private ResetPasswordToken FindToken(string email, string code)
         {
+            if (string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(code))
+                return null;
+
             var tokenQuery = from token in _db.Set<ResetPasswordToken>()
-                             where token.User.EMail.Equals(email) &&
-                             token.Code.Equals(code)
+                             where token.User.EMail == email &&
+                             token.Code == code
                              select token;
-            return tokenQuery.Any();
+            return tokenQuery.FirstOrDefault();
         }
 
         public bool SetPassword(string email, string code, string newPassword)
         {
-            User user = _userService.FindUser(null, email);
-            CheckIfCodeExistsWithException(email, code);
-            ResetPasswordToken token = user.ResetPasswordTokens.FirstOrDefault(token => token.Code == code);
+            PasswordPolicy.EnsureValid(newPassword);
 
-            bool success = token != null;
-            if (success)
-            {
-                if (DateTime.UtcNow > token.ExpirationTime)
-                    throw new Exception(StatusMessages.PasswordResetCodeExpired);
+            ResetPasswordToken token = FindToken(email, code);
+            if (token == null)
+                throw new ResetPasswordCodeMissingException(email, code);
+            if (DateTime.UtcNow > token.ExpirationTime)
+                throw new BadRequestException(StatusMessages.PasswordResetCodeExpired);
 
-                _userService.AddUserPassword(token.User, newPassword);
-                token.User.ResetPasswordTokens.Clear();
-                _db.SaveChanges();
-            }
-            return success;
+            _userService.AddUserPassword(token.User, newPassword);
+            token.User.ResetPasswordTokens.Clear();
+            _db.SaveChanges();
+            return true;
         }
     }
 }

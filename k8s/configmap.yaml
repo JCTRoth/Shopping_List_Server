@@ -9,6 +9,8 @@ data:
   ASPNETCORE_URLS: "http://0.0.0.0:5678"
   # Nothing to redirect to: TLS is terminated by Traefik in front of the pod.
   AppSettings__UseHttpsRedirect: "False"
+  # Trust Traefik's X-Forwarded-For so rate limiting is per client, not per ingress pod.
+  UseForwardedHeaders: "true"
 
   # SignalR messages are shared across API replicas through the in-cluster Redis service.
   ConnectionStrings__Redis: "redis:6379,abortConnect=false"

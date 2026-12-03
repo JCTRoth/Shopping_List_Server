@@ -12,6 +12,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using Newtonsoft.Json;
+using ShoppingListServer.Exceptions;
 using ShoppingListServer.Helpers;
 using ShoppingListServer.Models;
 using ShoppingListServer.Services.Interfaces;
@@ -40,6 +41,11 @@ namespace ShoppingListServer.Services
 
         public async Task<HttpResponseMessage> AuthenticateFacebook(FacebookProfile facebookProfile, string accessToken)
         {
+            if (facebookProfile == null || string.IsNullOrWhiteSpace(accessToken))
+            {
+                throw new AccountAuthenticationFailedException();
+            }
+
             // verify access token whith this link:
             // https://graph.facebook.com/debug_token?input_token=REPLACE_WITH_USER_ACCESS_TOKEN&access_token=REPLACE_WITH_FACEBOOK_APP_TOKEN
             // https://graph.facebook.com/debug_token?input_token=<user-token>&access_token=REPLACE_WITH_FACEBOOK_APP_TOKEN
@@ -51,18 +57,20 @@ namespace ShoppingListServer.Services
             // https://graph.facebook.com/REPLACE_WITH_FACEBOOK_APP_ID?access_token=REPLACE_WITH_FACEBOOK_APP_TOKEN
 
         
-            string uriString = "https://graph.facebook.com/" + _appSettings.FacebookAppID + "?access_token=" + accessToken + "?fields=email";
-            HttpResponseMessage response = await _restService.CreatePostRequest(uriString, "");
+            string uriString = "https://graph.facebook.com/me?fields=id,email&access_token="
+                + Uri.EscapeDataString(accessToken);
+            HttpResponseMessage response = await _restService.CreateGetRequest(uriString);
             if (response.IsSuccessStatusCode)
             {
                 string content = await response.Content.ReadAsStringAsync();
                 FacebookAuthenticationResponse fbResponse = JsonConvert.DeserializeObject<FacebookAuthenticationResponse>(content);
-                if (fbResponse != null)
+                if (fbResponse == null
+                    || string.IsNullOrWhiteSpace(fbResponse.Id)
+                    || !string.Equals(fbResponse.Id, facebookProfile.Id, StringComparison.Ordinal)
+                    || string.IsNullOrEmpty(fbResponse.EMail)
+                    || !string.Equals(fbResponse.EMail, facebookProfile.Email, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (string.IsNullOrEmpty(fbResponse.EMail) || fbResponse.EMail != facebookProfile.Email)
-                    {
-                        throw new Exception(StatusMessages.AccountAuthenticationFailed);
-                    }
+                    throw new AccountAuthenticationFailedException();
                 }
             }
             return response;
@@ -73,7 +81,7 @@ namespace ShoppingListServer.Services
             HttpResponseMessage response = await AuthenticateFacebook(facebookProfile, accessToken);
             if (!response.IsSuccessStatusCode)
             {
-                throw new Exception(StatusMessages.AccountAuthenticationFailed);
+                throw new AccountAuthenticationFailedException();
             }
             return response;
         }
@@ -92,22 +100,29 @@ namespace ShoppingListServer.Services
 
         public async Task<HttpResponseMessage> AuthenticateGoogle(GoogleUser googleUser, string accessToken)
         {
+            if (googleUser == null || string.IsNullOrWhiteSpace(accessToken))
+            {
+                throw new AccountAuthenticationFailedException();
+            }
+
             // verify access token whith this link:
             // https://www.googleapis.com/oauth2/v1/tokeninfo?access_token=
 
-            string uriString = "https://www.googleapis.com/oauth2/v1/tokeninfo?access_token=" + accessToken;
-            HttpResponseMessage response = await _restService.CreatePostRequest(uriString, "");
+            string uriString = "https://www.googleapis.com/oauth2/v1/tokeninfo?access_token=" + Uri.EscapeDataString(accessToken);
+            HttpResponseMessage response = await _restService.CreateGetRequest(uriString);
 
             if (response.IsSuccessStatusCode)
             {
                 string content = await response.Content.ReadAsStringAsync();
                 GoogleAuthenticationResponse googleResponse = JsonConvert.DeserializeObject<GoogleAuthenticationResponse>(content);
-                if (googleResponse != null)
+                if (googleResponse == null
+                    || !googleResponse.VerifiedEMail
+                    || string.IsNullOrEmpty(googleResponse.EMail)
+                    || !string.Equals(googleResponse.EMail, googleUser.Email, StringComparison.OrdinalIgnoreCase)
+                    || (!string.IsNullOrEmpty(googleUser.Id)
+                        && !string.Equals(googleResponse.UserId, googleUser.Id, StringComparison.Ordinal)))
                 {
-                    if (string.IsNullOrEmpty(googleResponse.EMail) || googleResponse.EMail != googleUser.Email)
-                    {
-                        throw new Exception(StatusMessages.AccountAuthenticationFailed);
-                    }
+                    throw new AccountAuthenticationFailedException();
                 }
             }
 
@@ -119,7 +134,7 @@ namespace ShoppingListServer.Services
             HttpResponseMessage response = await AuthenticateGoogle(googleUser, accessToken);
             if (!response.IsSuccessStatusCode)
             {
-                throw new Exception(StatusMessages.AccountAuthenticationFailed);
+                throw new AccountAuthenticationFailedException();
             }
             return response;
         }
@@ -144,94 +159,122 @@ namespace ShoppingListServer.Services
 
         public async Task<HttpResponseMessage> AuthenticateApple(AppleAccount appleAccount)
         {
+            if (appleAccount == null
+                || string.IsNullOrWhiteSpace(appleAccount.AuthorizationCode)
+                || string.IsNullOrWhiteSpace(appleAccount.UserId))
+            {
+                throw new AccountAuthenticationFailedException();
+            }
+
             // https://developer.apple.com/documentation/sign_in_with_apple/generate_and_validate_tokens
             // POST https://appleid.apple.com/auth/token
             // client_id=GenericListApp.iOS.app
             // client_secret=
             // grant_type=refresh_token
             // refresh_token=appleAccount.Token
-
-            //var assembly = Assembly.GetExecutingAssembly();
-            //string p8FileContents = "";
-            //using (Stream stream = assembly.GetManifestResourceStream(_appSettings.AppleSignInP8SecretResourcePath))
-            //{
-            //    using (StreamReader reader = new StreamReader(stream))
-            //    {
-            //        p8FileContents = reader.ReadToEnd();
-            //    }
-            //}
-            string p8FileContents = await System.IO.File.ReadAllTextAsync(_appSettings.AppleSignInP8SecretPath);
-
-            HttpResponseMessage response = new HttpResponseMessage(System.Net.HttpStatusCode.BadRequest);
-            string authenticatedEMail = "";
-            bool emailVerified = false;
-            string sub = "";
-            if (!string.IsNullOrEmpty(p8FileContents))
+            string p8FileContents;
+            try
             {
-                string secret = GenerateClientSecretJWT(p8FileContents);
-                FormUrlEncodedContent content = new FormUrlEncodedContent(new Dictionary<string, string>
-                {
-                    { "grant_type", "authorization_code" },
-                    { "code", appleAccount.AuthorizationCode },
-                    { "client_id", _appSettings.AppleClientID },
-                    { "client_secret", secret },
-                });
+                p8FileContents = await System.IO.File.ReadAllTextAsync(_appSettings.AppleSignInP8SecretPath);
+            }
+            catch (Exception)
+            {
+                // A missing/unreadable key is a server configuration problem, but
+                // the caller must not receive a path or stack trace.
+                throw new AccountAuthenticationFailedException();
+            }
 
+            if (string.IsNullOrWhiteSpace(p8FileContents))
+            {
+                throw new AccountAuthenticationFailedException();
+            }
+
+            HttpResponseMessage response;
+            string secret;
+            try
+            {
+                secret = GenerateClientSecretJWT(p8FileContents);
+            }
+            catch (Exception)
+            {
+                throw new AccountAuthenticationFailedException();
+            }
+
+            using (FormUrlEncodedContent content = new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                { "grant_type", "authorization_code" },
+                { "code", appleAccount.AuthorizationCode },
+                { "client_id", _appSettings.AppleClientID ?? string.Empty },
+                { "client_secret", secret },
+            }))
+            {
                 HttpClient client = _restService.GetClient();
-                var header = new ProductHeaderValue("Xamarin", "1.0");
-                var userAgentHeader = new ProductInfoHeaderValue(header);
-                client.DefaultRequestHeaders.UserAgent.Add(userAgentHeader);
+                if (!client.DefaultRequestHeaders.UserAgent.Any())
+                {
+                    var header = new ProductHeaderValue("Xamarin", "1.0");
+                    client.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue(header));
+                }
 
                 response = await client.PostAsync("https://appleid.apple.com/auth/token", content);
+            }
 
-                if (response.IsSuccessStatusCode)
+            string authenticatedEMail = string.Empty;
+            bool emailVerified = false;
+            string sub = string.Empty;
+
+            if (response.IsSuccessStatusCode)
+            {
+                try
                 {
                     string responseContent = await response.Content.ReadAsStringAsync();
-                    AppleAuthenticationToken authenticationToken = JsonConvert.DeserializeObject<AppleAuthenticationToken>(responseContent);
-                    if (authenticationToken != null)
+                    AppleAuthenticationToken authenticationToken =
+                        JsonConvert.DeserializeObject<AppleAuthenticationToken>(responseContent);
+                    if (authenticationToken == null || string.IsNullOrWhiteSpace(authenticationToken.IdToken))
                     {
-                        JwtSecurityTokenHandler handler = new JwtSecurityTokenHandler();
-                        SecurityToken jsonToken = handler.ReadToken(authenticationToken.IdToken);
-                        JwtSecurityToken tokenS = jsonToken as JwtSecurityToken;
-
-                        // Example:
-                        // {
-                        //  "iss": "https://appleid.apple.com",
-                        //  "aud": "GenericListApp.iOS.app",
-                        //  "exp": 1681302687,
-                        //  "iat": 1681216287,
-                        //  "sub": "xxxxxx.yyyyyy.zzzzzz",
-                        //  "at_hash": "Gv_P_lDpLSUoG_fhfPeQzg",
-                        //  "email": "<name>@icloud.com",
-                        //  "email_verified": "true",
-                        //  "auth_time": 1681216156,
-                        //  "nonce_supported": true,
-                        //  "real_user_status": 2
-                        // }
-
-                        Claim emailClaim = tokenS.Claims.FirstOrDefault(claim => claim.Type == "email");
-                        if (emailClaim != null)
-                        {
-                            authenticatedEMail = emailClaim.Value;
-                        }
-                        Claim emailVerifiedClaim = tokenS.Claims.FirstOrDefault(claim => claim.Type == "email_verified");
-                        if (emailVerifiedClaim != null)
-                        {
-                            emailVerified = emailVerifiedClaim.Value == "true";
-                        }
-                        Claim subClaim = tokenS.Claims.FirstOrDefault(claim => claim.Type == "sub");
-                        if (subClaim != null)
-                        {
-                            sub = subClaim.Value;
-                        }
+                        throw new AccountAuthenticationFailedException();
                     }
+
+                    JwtSecurityTokenHandler handler = new JwtSecurityTokenHandler();
+                    if (!(handler.ReadToken(authenticationToken.IdToken) is JwtSecurityToken tokenS))
+                    {
+                        throw new AccountAuthenticationFailedException();
+                    }
+
+                    // Validate the claims that do not need Apple's signing keys.
+                    // The token was received directly from Apple over TLS.
+                    if (!string.Equals(tokenS.Issuer, "https://appleid.apple.com", StringComparison.Ordinal)
+                        || tokenS.Audiences == null
+                        || !tokenS.Audiences.Contains(_appSettings.AppleClientID)
+                        || tokenS.ValidTo <= DateTime.UtcNow)
+                    {
+                        throw new AccountAuthenticationFailedException();
+                    }
+
+                    authenticatedEMail = tokenS.Claims.FirstOrDefault(claim => claim.Type == "email")?.Value ?? string.Empty;
+                    emailVerified = string.Equals(
+                        tokenS.Claims.FirstOrDefault(claim => claim.Type == "email_verified")?.Value,
+                        "true",
+                        StringComparison.OrdinalIgnoreCase);
+                    sub = tokenS.Claims.FirstOrDefault(claim => claim.Type == "sub")?.Value ?? string.Empty;
+                }
+                catch (AccountAuthenticationFailedException)
+                {
+                    throw;
+                }
+                catch (Exception)
+                {
+                    throw new AccountAuthenticationFailedException();
                 }
             }
-            bool userIdValidation = !string.IsNullOrEmpty(sub) && sub == appleAccount.UserId;
-            bool emailValidation = !string.IsNullOrEmpty(authenticatedEMail) && authenticatedEMail == appleAccount.Email && emailVerified;
-            if (!userIdValidation && !emailValidation)
+
+            bool userIdValidation = !string.IsNullOrEmpty(sub)
+                && string.Equals(sub, appleAccount.UserId, StringComparison.Ordinal);
+            bool emailValidation = string.IsNullOrEmpty(authenticatedEMail)
+                || (emailVerified && string.Equals(authenticatedEMail, appleAccount.Email, StringComparison.OrdinalIgnoreCase));
+
+            if (!userIdValidation || !emailValidation)
             {
-                throw new Exception(StatusMessages.AccountAuthenticationFailed);
+                throw new AccountAuthenticationFailedException();
             }
 
             return response;
@@ -242,7 +285,7 @@ namespace ShoppingListServer.Services
             HttpResponseMessage response = await AuthenticateApple(appleAccount);
             if (!response.IsSuccessStatusCode)
             {
-                throw new Exception(StatusMessages.AccountAuthenticationFailed);
+                throw new AccountAuthenticationFailedException();
             }
             return response;
         }

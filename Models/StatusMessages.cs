@@ -13,6 +13,9 @@ namespace ShoppingListServer.Models
     public class StatusMessages
     {
         public static string SomethingWentWrong = "SomethingWentWrong";
+        public static string InvalidRequest = "InvalidRequest";
+        public static string PasswordInvalid = "PasswordInvalid";
+        public static string ProfilePictureInvalid = "ProfilePictureInvalid";
         public static string EMailInUse = "EMailInUse"; // "The E-Mail is already in use.";
         public static string EMailInvalid = "EMailInvalid"; //"E-Mail invalid";
         public static string ItemNotFound = "ItemNotFound"; //"The requested item has not been found.";

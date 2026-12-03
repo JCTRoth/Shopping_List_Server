@@ -80,7 +80,9 @@ bash scripts/deploy.sh
 ----
 
 The script creates or updates the namespace and secrets, applies `k8s/`, waits for PostgreSQL and
-Redis, then rolls out the API. TLS terminates at the Traefik ingress.
+Redis, then rolls out the API. TLS terminates at the Traefik ingress. The ConfigMap enables
+forwarded headers so request rate limiting uses the real client address; keep the API behind the
+ingress (the NetworkPolicy already restricts direct access) so those headers cannot be spoofed.
 
 The deploy script removes the retired MinIO deployment, service, ingress, PVC, and secret after the
 PostgreSQL-backed API has rolled out. This discards the old profile pictures as agreed. Legacy MySQL

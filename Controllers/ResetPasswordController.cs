@@ -2,7 +2,8 @@
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using Newtonsoft.Json;
+using Microsoft.AspNetCore.RateLimiting;
+using ShoppingListServer.Helpers;
 using ShoppingListServer.Models;
 using ShoppingListServer.Services.Interfaces;
 
@@ -12,6 +13,7 @@ namespace ShoppingListServer.Controllers
     [Authorize]
     [ApiController]
     [Route("rp")]
+    [EnableRateLimiting("auth")]
     public class ResetPasswordController : Controller
     {
         private IResetPasswordService _resetPasswordService;
@@ -31,12 +33,13 @@ namespace ShoppingListServer.Controllers
         [AllowAnonymous]
         public async Task<IActionResult> RequestResetPasswordCode([FromBody] object jsonBody)
         {
-            Tuple<string> email = JsonConvert.DeserializeObject<Tuple<string>>(jsonBody.ToString());
-            bool success = await _resetPasswordService.SendResetPasswordEMailAndAddToken(email.Item1);
-            if (success)
-                return Ok();
-            else
-                return BadRequest(StatusMessages.SomethingWentWrong);
+            Tuple<string> email = RequestJson.Deserialize<Tuple<string>>(jsonBody);
+            if (string.IsNullOrWhiteSpace(email.Item1))
+                return BadRequest(new { message = StatusMessages.InvalidRequest });
+
+            // Always answer the same way, whether the address exists or not.
+            await _resetPasswordService.SendResetPasswordEMailAndAddToken(email.Item1);
+            return Ok();
         }
 
         /// <summary>
@@ -51,7 +54,7 @@ namespace ShoppingListServer.Controllers
         [AllowAnonymous]
         public IActionResult IsResetPasswordCodeValid([FromBody] object jsonBody)
         {
-            Tuple<string, string> tuple = JsonConvert.DeserializeObject<Tuple<string, string>>(jsonBody.ToString());
+            Tuple<string, string> tuple = RequestJson.Deserialize<Tuple<string, string>>(jsonBody);
             string email = tuple.Item1;
             string code = tuple.Item2;
             bool success = _resetPasswordService.CheckIfCodeExistsWithException(email, code);
@@ -72,7 +75,7 @@ namespace ShoppingListServer.Controllers
         [AllowAnonymous]
         public IActionResult ResetPassword([FromBody] object jsonBody)
         {
-            Tuple<string, string, string> tuple = JsonConvert.DeserializeObject<Tuple<string, string, string>>(jsonBody.ToString());
+            Tuple<string, string, string> tuple = RequestJson.Deserialize<Tuple<string, string, string>>(jsonBody);
             string email = tuple.Item1;
             string code = tuple.Item2;
             string newPassword = tuple.Item3;

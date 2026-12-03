@@ -33,6 +33,9 @@ namespace ShoppingListServer.Services
         */
         public async Task SendListAdded(User user, ShoppingList list, ShoppingListPermissionType permission)
         {
+            if (user == null || list == null)
+                return;
+
             string userJson = user == null ? "" : JsonConvert.SerializeObject(user.WithoutPassword());
             string listJson = JsonConvert.SerializeObject(list);
             List<string> users = _shoppingService.Value.GetUsersWithPermissionsFiltered(user.Id, list.SyncId, permission);
@@ -41,6 +44,9 @@ namespace ShoppingListServer.Services
 
         public async Task SendListAdded(User thisUser, User targetUser, ShoppingList list)
         {
+            if (targetUser == null || list == null)
+                return;
+
             string userJson = thisUser == null ? "" : JsonConvert.SerializeObject(thisUser.WithoutPassword());
             string listJson = JsonConvert.SerializeObject(list);
             await _hubContext.Clients.Users(targetUser.Id).SendAsync("ListAdded", userJson, listJson);
@@ -50,6 +56,9 @@ namespace ShoppingListServer.Services
         // if permission == Read then it's send to all users that have read permission on that list.
         public async Task SendListUpdated(User user, ShoppingList list, ShoppingListPermissionType permission)
         {
+            if (user == null || list == null)
+                return;
+
             string userJson = JsonConvert.SerializeObject(user.WithoutPassword());
             string listJson = JsonConvert.SerializeObject(list);
             List<string> users = _shoppingService.Value.GetUsersWithPermissionsFiltered(user.Id, list.SyncId, permission);
@@ -58,6 +67,9 @@ namespace ShoppingListServer.Services
 
         public async Task SendListPropertyChanged(User user, string listSyncId, string propertyName, string propertyValue, ShoppingListPermissionType permission)
         {
+            if (user == null)
+                return;
+
             string userJson = JsonConvert.SerializeObject(user.WithoutPassword());
             List<string> users = _shoppingService.Value.GetUsersWithPermissionsFiltered(user.Id, listSyncId, permission);
             await _hubContext.Clients.Users(users).SendAsync("ListPropertyChanged", userJson, listSyncId, propertyName, propertyValue);
@@ -65,6 +77,9 @@ namespace ShoppingListServer.Services
 
         public async Task SendListRemoved(User user, string listSyncId, ShoppingListPermissionType permission)
         {
+            if (user == null)
+                return;
+
             string userJson = JsonConvert.SerializeObject(user.WithoutPassword());
             List<string> users = _shoppingService.Value.GetUsersWithPermissionsFiltered(user.Id, listSyncId, permission);
             await _hubContext.Clients.Users(users).SendAsync("ListRemoved", userJson, listSyncId);
@@ -72,6 +87,9 @@ namespace ShoppingListServer.Services
 
         public async Task SendListRemoved(User user, string listSyncId, string userId)
         {
+            if (user == null || string.IsNullOrEmpty(userId))
+                return;
+
             string userJson = JsonConvert.SerializeObject(user.WithoutPassword());
             await _hubContext.Clients.Users(userId).SendAsync("ListRemoved", userJson, listSyncId);
         }
@@ -83,6 +101,9 @@ namespace ShoppingListServer.Services
             string listSyncId,
             ShoppingListPermissionType permission)
         {
+            if (thisUser == null)
+                return false;
+
             try
             {
                 string userJson = targetUser == null ? "" : JsonConvert.SerializeObject(targetUser.WithoutPassword());
@@ -103,6 +124,9 @@ namespace ShoppingListServer.Services
             User targetUser,
             string listSyncId)
         {
+            if (thisUser == null)
+                return false;
+
             try
             {
                 string userJson = targetUser == null ? "" : JsonConvert.SerializeObject(targetUser.WithoutPassword());
@@ -124,6 +148,9 @@ namespace ShoppingListServer.Services
             string listSyncId,
             ShoppingListPermissionType permission)
         {
+            if (user == null)
+                return false;
+
             try
             {
                 string userJson = JsonConvert.SerializeObject(user.WithoutPassword());
@@ -144,6 +171,9 @@ namespace ShoppingListServer.Services
             string listSyncId,
             ShoppingListPermissionType permission)
         {
+            if (user == null)
+                return false;
+
             try
             {
                 string userJson = JsonConvert.SerializeObject(user.WithoutPassword());
@@ -165,6 +195,9 @@ namespace ShoppingListServer.Services
             string listSyncId,
             ShoppingListPermissionType permission)
         {
+            if (user == null)
+                return false;
+
             try
             {
                 string userJson = JsonConvert.SerializeObject(user.WithoutPassword());

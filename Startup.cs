@@ -11,16 +11,20 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.OpenApi.Models;
+using Microsoft.OpenApi;
 using ShoppingListServer.Database;
+using ShoppingListServer.Exceptions;
 using ShoppingListServer.Helpers;
+using ShoppingListServer.Models;
 using ShoppingListServer.Services;
 using ShoppingListServer.LiveUpdates;
 using ShoppingListServer.Services.Interfaces;
 using Microsoft.Extensions.Hosting;
 using Microsoft.AspNetCore.Diagnostics;
-using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.RateLimiting;
+using Microsoft.Extensions.Logging;
 using Npgsql;
 using FirebaseAdmin;
 using Google.Apis.Auth.OAuth2;
@@ -47,12 +51,22 @@ namespace ShoppingListServer
         public void ConfigureServices(IServiceCollection services)
         {
             services.AddCors();
-            services.AddControllers();
+            services.AddControllersWithViews();
             services.AddEndpointsApiExplorer();
 
-            // Replaced asp .net core 2.0 AddMvc()
-            services.AddMvc().SetCompatibilityVersion(CompatibilityVersion.Version_3_0);
-            services.AddControllersWithViews();
+            // Credential endpoints are the most attractive brute-force targets.
+            // This is a per-instance/ip limiter; it is a speed bump, not a
+            // replacement for a gateway/WAF limit in production.
+            services.AddRateLimiter(options =>
+            {
+                options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+                options.AddFixedWindowLimiter("auth", limiter =>
+                {
+                    limiter.PermitLimit = 30;
+                    limiter.Window = TimeSpan.FromMinutes(1);
+                    limiter.QueueLimit = 0;
+                });
+            });
 
             // Swagger / OpenAPI documentation, available at /swagger
             services.AddSwaggerGen(options =>
@@ -91,19 +105,9 @@ namespace ShoppingListServer
                     In = ParameterLocation.Header,
                     Description = "Enter the JWT returned by POST /Users/authenticate."
                 });
-                options.AddSecurityRequirement(new OpenApiSecurityRequirement
+                options.AddSecurityRequirement(document => new OpenApiSecurityRequirement
                 {
-                    {
-                        new OpenApiSecurityScheme
-                        {
-                            Reference = new OpenApiReference
-                            {
-                                Type = ReferenceType.SecurityScheme,
-                                Id = "Bearer"
-                            }
-                        },
-                        Array.Empty<string>()
-                    }
+                    [new OpenApiSecuritySchemeReference("Bearer", document)] = []
                 });
             });
 
@@ -112,8 +116,10 @@ namespace ShoppingListServer
             services.Configure<AppSettings>(appSettingsSection);
 
             // configure jwt authentication
-            var appSettings = appSettingsSection.Get<AppSettings>();
-            var key = Encoding.ASCII.GetBytes(appSettings.Secret);
+            var appSettings = appSettingsSection.Get<AppSettings>()
+                ?? throw new InvalidOperationException("The AppSettings configuration section is missing.");
+            ValidateJwtSecret(appSettings.Secret);
+            var key = Encoding.UTF8.GetBytes(appSettings.Secret);
             services.AddAuthentication(x =>
             {
                 x.DefaultAuthenticateScheme = JwtBearerDefaults.AuthenticationScheme;
@@ -129,7 +135,10 @@ namespace ShoppingListServer
                     IssuerSigningKey = new SymmetricSecurityKey(key),
                     ValidateIssuer = false,
                     ValidateAudience = false,
-                    ValidateLifetime = false
+                    // Tokens are bearer credentials; accepting an expired one forever
+                    // would make a leaked token impossible to revoke.
+                    ValidateLifetime = true,
+                    ClockSkew = TimeSpan.FromMinutes(2)
                 };
 
                 // API Key AUTH.
@@ -155,7 +164,6 @@ namespace ShoppingListServer
 
            });
 
-            services.AddMvc().SetCompatibilityVersion(CompatibilityVersion.Version_3_0);
             var signalRBuilder = services.AddSignalR();
             var redisConnectionString = Configuration.GetConnectionString("Redis");
             if (!string.IsNullOrWhiteSpace(redisConnectionString))
@@ -240,18 +248,58 @@ namespace ShoppingListServer
         // This method gets called by the runtime. Use this method to configure the HTTP request pipeline.
         public void Configure(IApplicationBuilder app, IWebHostEnvironment env)
         {
-            // All non handled exceptions in the controllers are handled by simply responding with the exceptions message.
-            // https://stackoverflow.com/a/55166404
-            // https://stackoverflow.com/a/38935583
+            // Behind the Kubernetes ingress the direct peer is Traefik, so the
+            // rate limiter must see the forwarded client address. This is opt-in
+            // because a directly exposed API must not trust spoofed headers.
+            if (Configuration.GetValue<bool>("UseForwardedHeaders"))
+            {
+                var forwardedHeaders = new ForwardedHeadersOptions
+                {
+                    ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto
+                };
+                forwardedHeaders.KnownNetworks.Clear();
+                forwardedHeaders.KnownProxies.Clear();
+                app.UseForwardedHeaders(forwardedHeaders);
+            }
+
+            // Map expected client errors to useful status codes and never leak
+            // internal exception details (database messages, paths, stack traces).
             app.UseExceptionHandler(c => c.Run(async context =>
             {
-                var exceptionHandlerPathFeature = context.Features.Get<IExceptionHandlerPathFeature>();
-                var exception = exceptionHandlerPathFeature.Error;
+                var exception = context.Features.Get<IExceptionHandlerPathFeature>()?.Error;
 
-                // Setting the reason phrase: https://stackoverflow.com/a/42039124
-                context.Response.HttpContext.Features.Get<IHttpResponseFeature>().ReasonPhrase = exception.Message;
+                (int StatusCode, string Message) response = exception switch
+                {
+                    BadRequestException badRequest when badRequest.ClientMessage == StatusMessages.UserNotFound
+                        => (StatusCodes.Status404NotFound, StatusMessages.UserNotFound),
+                    BadRequestException badRequest when badRequest.ClientMessage == StatusMessages.ListNotFound
+                        => (StatusCodes.Status404NotFound, StatusMessages.ListNotFound),
+                    BadRequestException badRequest => (StatusCodes.Status400BadRequest, badRequest.ClientMessage),
+                    EMailIInvalidException => (StatusCodes.Status400BadRequest, StatusMessages.EMailInvalid),
+                    EMailInUseException => (StatusCodes.Status409Conflict, StatusMessages.EMailInUse),
+                    PasswordIncorrectException => (StatusCodes.Status401Unauthorized, StatusMessages.PasswordIncorrect),
+                    AccountAuthenticationFailedException => (StatusCodes.Status401Unauthorized, StatusMessages.AccountAuthenticationFailed),
+                    UserNotFoundException => (StatusCodes.Status404NotFound, StatusMessages.UserNotFound),
+                    ShoppingListNotFoundException => (StatusCodes.Status404NotFound, StatusMessages.ListNotFound),
+                    NoShoppingListPermissionException => (StatusCodes.Status403Forbidden, StatusMessages.MissingListPermission),
+                    ResetPasswordCodeMissingException => (StatusCodes.Status400BadRequest, StatusMessages.PasswordResetCodeMissing),
+                    ArgumentException => (StatusCodes.Status400BadRequest, StatusMessages.InvalidRequest),
+                    BadHttpRequestException badHttpRequest => (badHttpRequest.StatusCode, StatusMessages.InvalidRequest),
+                    _ => (StatusCodes.Status500InternalServerError, StatusMessages.SomethingWentWrong)
+                };
+
+                if (response.StatusCode >= 500)
+                {
+                    context.RequestServices
+                        .GetRequiredService<ILoggerFactory>()
+                        .CreateLogger("GlobalExceptionHandler")
+                        .LogError(exception, "Unhandled exception while processing {Method} {Path}",
+                            context.Request.Method, context.Request.Path);
+                }
+
+                context.Response.StatusCode = response.StatusCode;
                 context.Response.ContentType = "application/json";
-                await context.Response.Body.WriteAsync(Encoding.UTF8.GetBytes(exception.Message));
+                await context.Response.WriteAsJsonAsync(new { message = response.Message });
             }));
 
             // Handle all other non cached exceptions
@@ -264,6 +312,7 @@ namespace ShoppingListServer
                 .AllowAnyHeader());
 
             app.UseRouting();
+            app.UseRateLimiter();
 
             // Swagger UI:            /swagger
             // OpenAPI document:      /swagger/v1/swagger.json
@@ -345,6 +394,13 @@ namespace ShoppingListServer
                         context.Database.CloseConnection();
                     }
                 }
+                else if (context.Database.IsSqlite())
+                {
+                    // SQLite is the local/test provider. The migrations are authored for
+                    // PostgreSQL, so build the local schema directly from the current model
+                    // instead of comparing it against the PostgreSQL migration snapshot.
+                    context.Database.EnsureCreated();
+                }
                 else
                 {
                     context.Database.Migrate();
@@ -356,6 +412,21 @@ namespace ShoppingListServer
         private void Unhandled_Exceptions(object sender, UnhandledExceptionEventArgs e)
         {
             // Console.WriteLine("Unhandled Exception:" + (e.ExceptionObject as Exception).Message);
+        }
+
+        /// <summary>
+        /// HS256 needs at least 256 bits of key material. Also reject the checked-in
+        /// placeholder so a deployment cannot accidentally sign tokens with it.
+        /// </summary>
+        private static void ValidateJwtSecret(string secret)
+        {
+            if (string.IsNullOrWhiteSpace(secret)
+                || secret.StartsWith("REPLACE_", StringComparison.Ordinal)
+                || Encoding.UTF8.GetByteCount(secret) < 32)
+            {
+                throw new InvalidOperationException(
+                    "AppSettings:Secret must be a random value of at least 32 bytes and must not be a placeholder.");
+            }
         }
     }
 }

@@ -1,6 +1,7 @@
 ﻿using Microsoft.Extensions.Options;
 using ShoppingListServer.Database;
 using ShoppingListServer.Entities;
+using ShoppingListServer.Exceptions;
 using ShoppingListServer.Helpers;
 using ShoppingListServer.Logic;
 using ShoppingListServer.Models;
@@ -43,9 +44,9 @@ namespace ShoppingListServer.Services
         {
             User user = _db.FindUser_ID(userId);
             if (user.IsVerified)
-                throw new Exception(StatusMessages.UserIsAlreadyVerified);
+                throw new BadRequestException(StatusMessages.UserIsAlreadyVerified);
             if (string.IsNullOrEmpty(user.EMail))
-                throw new Exception(StatusMessages.UserHasNoEMailAddress);
+                throw new BadRequestException(StatusMessages.UserHasNoEMailAddress);
             EMailVerificationToken token = AddEMailVerificationToken(user);
             return await SendEMailWithUrlCode(user.Username, user.EMail, token.UrlCode);
         }
@@ -53,10 +54,11 @@ namespace ShoppingListServer.Services
         // Sends a verification e-mail 
         private async Task<bool> SendEMailWithUrlCode(string username, string targetEMail, string urlCode)
         {
-            SmtpClient client = new SmtpClient();
+            using SmtpClient client = new SmtpClient();
             client.Host = _appSettings.NoReplyEMailHost;
             client.Port = _appSettings.NoReplyEMailPort;
             client.EnableSsl = true;
+            client.Timeout = 10000;
             client.Credentials = new NetworkCredential(_appSettings.NoReplyEMailAddress, _appSettings.NoReplyEMailPassword);
 
             string link = "https://shopping-now.net/verify/em/" + urlCode;
@@ -114,7 +116,7 @@ namespace ShoppingListServer.Services
             if (t != null)
             {
                 if (DateTime.UtcNow > t.ExpirationTime)
-                    throw new Exception(StatusMessages.EMailVerificationLinkExpired);
+                    throw new BadRequestException(StatusMessages.EMailVerificationLinkExpired);
 
                 u = t.User;
                 u.EMailVerificationTokens.Clear();

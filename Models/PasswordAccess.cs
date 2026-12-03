@@ -37,15 +37,33 @@ namespace ShoppingListServer.Models
 
         public static bool IsPasswordValid(byte[] salt, string sourcePasswordHash, string targetPassword)
         {
-            if (string.IsNullOrEmpty(targetPassword) || salt == null)
+            if (string.IsNullOrEmpty(targetPassword)
+                || string.IsNullOrEmpty(sourcePasswordHash)
+                || salt == null)
+            {
                 return false;
-            string passwordHash = PasswordAccess.HashString(salt, targetPassword);
-            return sourcePasswordHash.Equals(passwordHash);
+            }
+
+            try
+            {
+                byte[] expected = Convert.FromBase64String(sourcePasswordHash);
+                byte[] actual = Convert.FromBase64String(PasswordAccess.HashString(salt, targetPassword));
+                return CryptographicOperations.FixedTimeEquals(expected, actual);
+            }
+            catch (FormatException)
+            {
+                return false;
+            }
         }
 
         // Hash the given string using PBKDF2 with SHA​-512 and a recommended 128 bit (16 byte) long salt.
         public static string HashString(byte[] salt, string value)
         {
+            if (salt == null)
+                throw new ArgumentNullException(nameof(salt));
+            if (value == null)
+                throw new ArgumentNullException(nameof(value));
+
             // 32 bytes requested is sufficient for password hashing, see https://security.stackexchange.com/a/58450
             // https://docs.microsoft.com/en-us/aspnet/core/security/data-protection/consumer-apis/password-hashing?view=aspnetcore-5.0
             return Convert.ToBase64String(KeyDerivation.Pbkdf2(
