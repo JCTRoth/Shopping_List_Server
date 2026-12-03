@@ -1,3 +1,0 @@
-﻿namespace ShoppingListServer.Models.Commands
-{
-}
