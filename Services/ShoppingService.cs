@@ -722,11 +722,6 @@ namespace ShoppingListServer.Services
             return permission != null && permission.PermissionType.HasFlag(expectedPermission);
         }
 
-        private bool CheckPermission(ShoppingList list, string userId, ShoppingListPermissionType expectedPermission)
-        {
-            return CheckPermission(GetPermission(list, userId), expectedPermission);
-        }
-
         private void CheckPermissionWithException(ShoppingList list, string userId, ShoppingListPermissionType expectedPermission)
         {
             ShoppingListPermission permission = GetPermission(list, userId);
