@@ -7,56 +7,289 @@
 
 == Overview
 
-This document describes every JSON object exchanged between the Shopping List Server and its clients. It covers REST API request/response bodies, SignalR real-time messages, and internal file-based JSON storage.
+This document is the contract reference for every JSON structure exchanged by the Shopping List
+Server: REST request bodies, REST response bodies, error bodies, and SignalR real-time messages. It
+also lists the few endpoints that deliberately answer with a non-JSON body (plain text, an image, or
+an HTML app-link fallback).
 
-For how the database stores and retrieves data that feeds these JSON responses, see link:database-integration.adoc[Database Integration].
+The field names, types, nullability, enum encodings, and status codes below are taken from the
+controllers and DTOs in this repository. Responses are serialized by ASP.NET Core with
+System.Text.Json, so REST JSON uses *camelCase*. The spelling of `EMail` is important: the emitted
+REST key is `eMail`, not `email`.
+
+For how the relational database stores the data behind these responses, see
+link:database-integration.adoc[Database Integration].
 
 '''
 
 == Authentication
 
-All authenticated endpoints require a JWT Bearer token in the `Authorization` header:
+All authenticated endpoints require a JWT bearer token in the `Authorization` header:
 
-[source]
+[source,http]
 ----
 Authorization: Bearer <jwt-token>
 ----
 
-Tokens are signed with HS256 and expire after 30 days; expired tokens are rejected with `401
-Unauthorized`. Authentication, registration, verification-resend, and password-reset endpoints are
-limited to 30 requests per minute per client; excess requests receive `429 Too Many Requests`.
+Tokens are signed with HS256 and expire after 30 days. `POST /users/authenticate` returns the token;
+registration and social-registration endpoints do *not* return a token. A missing, malformed, or
+expired token produces `401 Unauthorized` with an empty body. A valid token with the wrong role, or
+a failed ownership/association check, produces `403 Forbidden` with an empty body.
 
-For SignalR connections, the token can alternatively be passed as a query parameter:
+The JWT carries the user id (`nameid`), email, and role (`user` or `admin`). Endpoints marked
+*role `user`* reject an admin token because the role claim is not `user`.
 
+Authentication, registration, social registration, verification-resend, and all password-reset
+endpoints are limited to 30 requests per minute per client. Excess requests receive
+`429 Too Many Requests` with an empty body.
+
+For SignalR, the token can alternatively be supplied as a query parameter:
+
+[source,http]
+----
+GET /shoppingserver/update?access_token=<jwt-token>
+----
+
+'''
+
+== Conventions
+
+=== JSON Serialization
+
+[cols="1,3", options="header"]
+|===
+| Topic | Rule
+
+| Response casing | camelCase (`syncId`, `productList`, `firstName`, `eMail`)
+| Null values | Emitted as JSON `null`; response DTOs do not omit null properties
+| Unknown fields | Ignored by request deserialization
+| Request casing | Case-insensitive; `eMail`, `email`, and `EMail` all bind to the same property
+| Timestamps | UTC ISO-8601 strings, e.g. `2026-12-12T18:11:35.2082924Z`
+| List strings | `name`, `category`, `dateString`, `notes`, and category strings are normalized to `""` when absent on a read
+| Item image paths | `imagePath` remains `null` when absent
+| `productList` | Always an array in responses, ordered by the stored item position
+| Empty success | Many mutations return `200 OK` with an empty body and no `Content-Type`
+|===
+
+=== Request Deserialization
+
+Most write endpoints take `[FromBody] object` and deserialize it with Newtonsoft.Json
+(`Helpers/RequestJson.cs`). This has two visible consequences:
+
+* Property names are case-insensitive.
+* A missing body or JSON `null` is rejected by `RequestJson` with a `400` JSON
+  `{ "message": "InvalidRequest" }`.
+* Malformed JSON is rejected earlier by model binding with `400 application/problem+json`.
+
+=== Tuple-Shaped Bodies
+
+Several endpoints use `Tuple<T1, ...>`. A tuple body can be sent in either of these forms:
+
+[source,json]
+----
+["first", "second", "third"]
+----
+
+[source,json]
+----
+{ "item1": "first", "item2": "second", "item3": "third" }
+----
+
+The array form is shown in the endpoint examples. The object form with `item1`, `item2`, ... is
+also accepted by Newtonsoft.Json and is used by some existing clients.
+
+=== Enum Values
+
+* `UserContactType` is serialized as a *number* in responses: `Default = 0`, `AllowSharing = 1`,
+  `Ignored = 2`. Requests accept either the number or the member name (for example `"AllowSharing"`).
+* `ShoppingListPermissionType` is returned as a *string name* by the permission endpoints because
+  the controller calls `ToString()`. `PUT /shopping/listpermission` expects a member name
+  (case-insensitive).
+* The SignalR `ListPermissionChanged` argument is an enum and is serialized by the SignalR JSON
+  protocol as a *number*, not a string name. See <<permission-types>>.
+
+=== Response Content Types
+
+[cols="2,2,3", options="header"]
+|===
+| Content-Type | Used by | Body
+
+| `application/json; charset=utf-8` | JSON endpoints | JSON object or array
+| `text/plain` | share-id and single-permission endpoints, and some controller `BadRequest(string)` paths | A bare token, list id, permission name, or status message without JSON quotes; controller `BadRequest(string)` adds `charset=utf-8`
+| `application/problem+json; charset=utf-8` | model-binding errors and no-argument `NotFound()` results | RFC 9110 Problem Details
+| `image/jpeg`, `image/png`, ... | profile-picture download | Raw image bytes
+| `text/html` | email verification and app-link fallbacks | HTML page
+| (none) | `200 OK` empty responses, `401`, `403`, `404` (unknown routes), `429` | Empty body
+|===
+
+=== Error Response
+
+There are four error-body shapes. Clients must handle all of them.
+
+.1. JSON status object
+[source,json]
+----
+{ "message": "StatusMessageConstant" }
+----
+
+Used by the global exception handler, by controller `BadRequest(new { message = ... })` returns, and
+by authentication failures.
+
+.2. Bare text status
 [source]
 ----
-/shoppingserver/update?access_token=<jwt-token>
+ListAlreadyAdded
 ----
+
+Some controller paths call `BadRequest(string)` or `Content(value, "text/plain")`. ASP.NET Core
+writes these as `text/plain`, not as a JSON string. Examples include `ListAlreadyAdded`,
+`ItemNotFound`, `ListUpdateFailed`, `ContactNotFound`, and `SomethingWentWrong`.
+
+.3. Problem Details
+[source,json]
+----
+{
+  "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1",
+  "title": "One or more validation errors occurred.",
+  "status": 400,
+  "errors": {
+    "$": ["'n' is an invalid start of a property name. Expected a '\"'. Path: $ | LineNumber: 0 | BytePositionInLine: 1."]
+  },
+  "traceId": "00-..."
+}
+----
+
+Returned for malformed JSON, model-binding failures, unsupported media types (`415`), and the
+no-argument `NotFound()` calls in the profile-picture endpoints. The `errors` object is present only
+for validation failures; do not depend on a fixed set of Problem Details fields.
+
+.4. Empty body
+`401 Unauthorized`, `403 Forbidden`, `429 Too Many Requests`, unknown routes (`404`), and successful
+mutations return no body at all.
+
+[[error-exception-mapping]]
+.Global exception mapping
+[cols="3,1,2", options="header"]
+|===
+| Exception | Status | Body
+
+| `BadRequestException` with `UserNotFound` or `ListNotFound` | 404 | `{ "message": "UserNotFound" }` / `{ "message": "ListNotFound" }`
+| `BadRequestException` (other message) | 400 | `{ "message": "<ClientMessage>" }`
+| `EMailIInvalidException` | 400 | `{ "message": "EMailInvalid" }`
+| `EMailInUseException` | 409 | `{ "message": "EMailInUse" }`
+| `PasswordIncorrectException` | 401 | `{ "message": "PasswordIncorrect" }`
+| `AccountAuthenticationFailedException` | 401 | `{ "message": "AccountAuthenticationFailed" }`
+| `UserNotFoundException` | 404 | `{ "message": "UserNotFound" }`
+| `ShoppingListNotFoundException` | 404 | `{ "message": "ListNotFound" }`
+| `NoShoppingListPermissionException` | 403 | `{ "message": "MissingListPermission" }`
+| `ResetPasswordCodeMissingException` | 400 | `{ "message": "PasswordResetCodeMissing" }`
+| `ArgumentException` | 400 | `{ "message": "InvalidRequest" }`
+| `BadHttpRequestException` | its status code | `{ "message": "InvalidRequest" }`
+| Any other exception | 500 | `{ "message": "SomethingWentWrong" }`
+|===
+
+IMPORTANT: `POST /users/authenticate` catches unknown-user and wrong-password exceptions itself and
+returns `400` with `{ "message": "Id or password is incorrect" }`. The `401 PasswordIncorrect`
+mapping is therefore not used by that endpoint.
+
+=== Status Message Constants
+
+[cols="2,3", options="header"]
+|===
+| Constant | Meaning / typical use
+
+| `SomethingWentWrong` | Generic operation failure; may be returned as a JSON object or bare text
+| `InvalidRequest` | Missing, null, or malformed request data
+| `PasswordInvalid` | Password is blank, shorter than 8 characters, or longer than 256 characters
+| `ProfilePictureInvalid` | Missing/empty file, unsupported image type, file over 5 MiB, malformed metadata, or invalid transformation values
+| `EMailInUse` | Email address is already registered
+| `EMailInvalid` | Email address is missing or has an invalid format/host
+| `ItemNotFound` | Shopping-list item is absent, or a rename would collide
+| `MissingListPermission` | Caller lacks the required permission on the list
+| `ListNotFound` | Shopping list does not exist
+| `UserNotFound` | User does not exist
+| `ContactNotFound` | Contact relationship does not exist
+| `PasswordIncorrect` | Password check failed (mapped to 401 if it escapes a service)
+| `PasswordResetCodeExpired` | Reset code is older than 15 minutes
+| `PasswordResetCodeMissing` | Reset code is absent or does not match
+| `EMailVerificationLinkExpired` | Verification link is older than 30 days
+| `UserIsAlreadyVerified` | Account's email is already verified
+| `UserHasNoEMailAddress` | Account has no email address to verify
+| `ContactAlreadyAdded` | The target user is already in the caller's contacts
+| `CannotAddYourselfAsContact` | Attempt to add the caller as their own contact
+| `ContactLinkExpired` | Contact share id is older than 2 days
+| `ListIsOwnedByBlockedUser` | List owner is marked `Ignored` by the caller
+| `NoProfilePictureFound` | No picture exists to transform
+| `AccountAuthenticationFailed` | Social sign-in token validation failed
+| `ListShareLinkExpired` | List share id has expired (list share ids are currently created without expiry)
+| `ListAlreadyAdded` | Caller already has a permission on the list, or the supplied `syncId` already exists
+| `ListUpdateFailed` | Shopping-list update could not be applied
+|===
+
+[[permission-types]]
+=== Permission Types
+
+`ShoppingListPermissionType` is a flags enum. Permission endpoints return the defined member name
+and `PUT /shopping/listpermission` accepts a member name. `Undefined` is not a valid grant.
+
+[cols="1,1,1,3", options="header"]
+|===
+| Name | Value | Binary | Description
+
+| `Undefined` | 0 | `00000` | No permissions
+| `Read` | 1 | `00001` | View the list and its permissions
+| `Write` | 3 | `00011` | Modify list items (includes `Read`)
+| `Delete` | 4 | `00100` | Delete the list for everyone
+| `AddPermission` | 8 | `01000` | Add a new member permission
+| `ModifyPermission` | 24 | `11000` | Add, change, and remove member permissions (includes `AddPermission`)
+| `WriteAndAddPermission` | 11 | `01011` | `Write` + `AddPermission`
+| `WriteAndModifyPermission` | 27 | `11011` | `Write` + `ModifyPermission`
+| `All` | 31 | `11111` | `Write` + `Delete` + `ModifyPermission`
+|===
+
+A member can never grant a permission they do not hold themselves. New permissions require
+`AddPermission`; changes/removals of another member's permission require `ModifyPermission`.
+Removing one's own permission is always allowed.
+
+=== Endpoints That Do Not Exchange JSON
+
+[cols="2,1,3", options="header"]
+|===
+| Endpoint | Access | Response
+
+| `HEAD /users/test` | Anonymous | `200 OK`, empty body; reachability check
+| `GET /users/rp/{code}` | Anonymous | HTML redirect page for a password-reset app link
+| `POST /users/contactlink/{userId}` | Anonymous | HTML redirect page for a contact app link
+| `GET /users/csid/{contactId}` | Anonymous | HTML redirect page for a contact app link
+| `GET /shopping/lsid/{listId}` | Anonymous | HTML redirect page for a list-share app link
+| `GET /users/profile_picture/{userId}` | Role `user` or `admin` | Raw image bytes (or a Problem Details 404)
+| `GET /verify/em/{urlCode}` | Anonymous | HTML verification result page
+| `GET /swagger/index.html` (`/swagger` redirects here) and `/swagger/v1/swagger.json` | Anonymous | Swagger UI and OpenAPI document
+|===
+
+The share-id endpoints and `GET /shopping/listpermission/{listId}/{userId}` return `text/plain`
+values; they are documented with their JSON neighbours because their values are part of the API
+contract.
 
 '''
 
 == Common JSON Models
 
-These models appear across multiple endpoints and SignalR messages.
+[[user-response]]
+=== UserResponseDto
 
-=== User
-
-Returned by authentication, registration, and contact endpoints. Sensitive fields are stripped via `WithoutPassword()` before serialization.
+Returned by registration, social registration, `GET /users/{id}`, contact endpoints, and share-id
+lookups. It never contains a token, role, external id, password hash, or salt.
 
 [source,json]
 ----
 {
   "id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-  "email": "user@example.com",
+  "eMail": "user@example.com",
   "firstName": "Alice",
   "lastName": "Smith",
   "username": "alice_s",
-  "externalId": null,
   "colorArgb": -16776961,
-  "passwordHash": null,
-  "salt": null,
-  "role": "user",
-  "token": "eyJhbGciOiJIUzI1NiIs...",
   "isVerified": true
 }
 ----
@@ -65,23 +298,113 @@ Returned by authentication, registration, and contact endpoints. Sensitive field
 |===
 | Field | Type | Nullable | Description
 
-| `id` | string (GUID) | No | Unique user identifier
-| `email` | string | Yes | User's email address
+| `id` | string (GUID) | No | User id
+| `eMail` | string | Yes | Email address; emitted with a capital `M` in the middle
 | `firstName` | string | Yes | First name
 | `lastName` | string | Yes | Last name
-| `username` | string | Yes | Display name (Unicode supported)
-| `externalId` | string | Yes | OAuth provider user ID (Apple/Google/Facebook)
-| `colorArgb` | integer | Yes | Profile color as `System.Drawing.Color.ToArgb()` value
-| `passwordHash` | string | Yes | Always `null` in responses (stripped by `WithoutPassword()`)
-| `salt` | string | Yes | Always `null` in responses
-| `role` | string | No | Always `"user"` (set server-side, ignored in requests)
-| `token` | string | Yes | JWT bearer token (only present after authentication)
-| `isVerified` | boolean | No | Whether the user's email is verified
+| `username` | string | Yes | Display name; Unicode is supported
+| `colorArgb` | integer | Yes | Profile color as `System.Drawing.Color.ToArgb()`
+| `isVerified` | boolean | No | Whether the email address is verified
 |===
 
+[[authenticated-user-response]]
+=== AuthenticatedUserResponseDto
+
+Returned only by `POST /users/authenticate`. It is a `UserResponseDto` plus `token`.
+
+[source,json]
+----
+{
+  "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9...",
+  "id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "eMail": "user@example.com",
+  "firstName": "Alice",
+  "lastName": "Smith",
+  "username": "alice_s",
+  "colorArgb": null,
+  "isVerified": true
+}
+----
+
+[cols="1,1,3", options="header"]
+|===
+| Field | Type | Description
+
+| `token` | string | HS256 JWT, valid for 30 days
+| other fields | | Same as <<user-response>>
+|===
+
+[[jwt-payload]]
+==== JWT structure
+
+The token is a standard compact JWS. Its header is:
+
+[source,json]
+----
+{ "alg": "HS256", "typ": "JWT" }
+----
+
+Its payload is:
+
+[source,json]
+----
+{
+  "nameid": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "email": "user@example.com",
+  "role": "user",
+  "nbf": 1797099256,
+  "exp": 1799691256,
+  "iat": 1797099256
+}
+----
+
+[cols="1,1,3", options="header"]
+|===
+| Claim | Type | Description
+
+| `nameid` | string | User id; becomes the caller's `ClaimTypes.NameIdentifier`
+| `email` | string | User email; becomes `ClaimTypes.Email`
+| `role` | string | `user` or `admin`; becomes `ClaimTypes.Role`
+| `nbf` | integer | Not-before time, Unix seconds; equal to `iat`
+| `exp` | integer | Expiry time, Unix seconds; `iat` + 30 days
+| `iat` | integer | Issued-at time, Unix seconds
+|===
+
+The token is signed, not encrypted; do not put secrets in custom claims. The server validates the
+signature and lifetime with a 2-minute clock skew and does not validate issuer or audience.
+
+[[user-contact-response]]
+=== UserContactResponseDto
+
+[source,json]
+----
+{
+  "user": {
+    "id": "b2c3d4e5-f6a7-8901-bcde-f23456789012",
+    "eMail": "friend@example.com",
+    "firstName": "Bob",
+    "lastName": "Jones",
+    "username": "bob_j",
+    "colorArgb": null,
+    "isVerified": true
+  },
+  "type": 1
+}
+----
+
+[cols="1,1,3", options="header"]
+|===
+| Field | Type | Description
+
+| `user` | UserResponseDto | The contact user
+| `type` | integer | `0` = `Default`, `1` = `AllowSharing`, `2` = `Ignored`
+|===
+
+[[shopping-list]]
 === ShoppingList
 
-Core shopping list object. `ProductList` is a projection of the list's item rows (see link:database-integration.adoc#storage-model[Storage Model]); it is not stored as a document.
+The list object exchanged by create, update, get, and list-overview endpoints. `productList` is a
+projection of the item rows, not a separately stored document.
 
 [source,json]
 ----
@@ -89,7 +412,7 @@ Core shopping list object. `ProductList` is a projection of the list's item rows
   "syncId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
   "name": "Weekly Groceries",
   "category": "Food",
-  "dateString": "2024-03-15T00:00:00",
+  "dateString": "",
   "notes": "Don't forget the organic section",
   "productList": [
     {
@@ -104,27 +427,29 @@ Core shopping list object. `ProductList` is a projection of the list's item rows
       },
       "count": 2,
       "checked": false
-    },
-    {
-      "item": {
-        "name": "Bread",
-        "imagePath": null,
-        "category": {
-          "name": "Bakery",
-          "colorHex": "#FFB74D",
-          "imagePath": null
-        }
-      },
-      "count": 1,
-      "checked": true
     }
   ]
 }
 ----
 
-=== GenericProduct
+[cols="2,1,1,3", options="header"]
+|===
+| Field | Type | Nullable | Description
 
-A product entry within a shopping list.
+| `syncId` | string (GUID) | No | List identity; assigned by the server on create
+| `name` | string | No | List name; required and non-blank on create/update
+| `category` | string | No | Free-form category; `""` when absent
+| `dateString` | string | No | Invariant date/time string; `""` means no date
+| `notes` | string | No | Free-form notes; `""` when absent
+| `productList` | GenericProduct[] | No | Items in display order; duplicate names collapse to the first occurrence
+|===
+
+The following properties exist in the entity but are *not* in the REST JSON:
+`lastChangeServerTime`, `version`, `owner`, `shareId`, `shoppingListPermissions`, `products`, and
+the computed `date` property. Use `GET /shopping/list_lastchange/{syncId}` for the change timestamp.
+
+[[generic-product]]
+=== GenericProduct
 
 [source,json]
 ----
@@ -147,85 +472,235 @@ A product entry within a shopping list.
 |===
 | Field | Type | Nullable | Description
 
-| `item` | GenericItem | No | The item definition
+| `item` | GenericItem | No | Item definition; the item name is its identity within a list
 | `count` | integer | No | Quantity
 | `checked` | boolean | No | Whether the item has been picked up
 |===
 
+[[generic-item]]
 === GenericItem
 
 [cols="2,1,1,3", options="header"]
 |===
 | Field | Type | Nullable | Description
 
-| `name` | string | No | Item display name
-| `imagePath` | string | Yes | URI to item image
-| `category` | Category | Yes | Item categorization
+| `name` | string | No | Item display name; required and non-blank
+| `imagePath` | string | Yes | URI or path to an item image
+| `category` | Category | No in responses | Always emitted by reads and writes; the service substitutes empty strings if the client omitted it
 |===
 
+[[category]]
 === Category
 
 [cols="2,1,1,3", options="header"]
 |===
 | Field | Type | Nullable | Description
 
-| `name` | string | No | Category display name
-| `colorHex` | string | Yes | Hex color code (e.g. `#FF5722`)
-| `imagePath` | string | Yes | URI to category icon
+| `name` | string | No | Category display name; `""` when absent
+| `colorHex` | string | No | Hex color, e.g. `#FF5722`; `""` when absent
+| `imagePath` | string | Yes | URI or path to a category icon
 |===
 
-=== Error Response
+[[list-permission-response]]
+=== ListPermissionResponseDto
 
-All error responses follow this format:
+Returned by `GET /shopping/listpermission/{listId}`. The wire keys are `item1` and `item2` because
+both clients deserialize the historical tuple shape.
+
+[source,json]
+----
+[
+  {
+    "item1": {
+      "id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+      "eMail": "alice@example.com",
+      "firstName": "Alice",
+      "lastName": "Smith",
+      "username": "alice_s",
+      "colorArgb": -16776961,
+      "isVerified": true
+    },
+    "item2": "WriteAndModifyPermission"
+  }
+]
+----
+
+[cols="1,1,3", options="header"]
+|===
+| Field | Type | Description
+
+| `item1` | UserResponseDto | The member
+| `item2` | string | Permission member name
+|===
+
+[[user-list-permission-entry]]
+=== User List Permission Entry
+
+Returned by `GET /shopping/listpermission` (no list id), one entry per list the caller can access:
+
+[source,json]
+----
+[
+  {
+    "item1": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+    "item2": "WriteAndModifyPermission"
+  }
+]
+----
+
+[cols="1,1,3", options="header"]
+|===
+| Field | Type | Description
+
+| `item1` | string (GUID) | Shopping-list `syncId`
+| `item2` | string | Permission member name
+|===
+
+[[list-last-change]]
+=== ListLastChangeTimeDTO
 
 [source,json]
 ----
 {
-  "message": "StatusMessageConstant"
+  "syncId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+  "lastChangeServerTime": "2026-12-12T18:11:35.2082924Z"
 }
 ----
 
-.Status Message Constants
-[cols="1,2", options="header"]
+[cols="1,1,3", options="header"]
 |===
-| Constant | Meaning
+| Field | Type | Description
 
-| `SomethingWentWrong` | Generic server error
-| `EMailInUse` | Email address already registered
-| `EMailInvalid` | Invalid email format
-| `ItemNotFound` | Shopping list item not found
-| `MissingListPermission` | Insufficient permissions on list
-| `ListNotFound` | Shopping list does not exist
-| `UserNotFound` | User does not exist
-| `ContactNotFound` | Contact relationship not found
-| `PasswordIncorrect` | Wrong password during authentication
-| `PasswordResetCodeExpired` | Reset code has expired
-| `PasswordResetCodeMissing` | No reset code provided
-| `EMailVerificationLinkExpired` | Verification link has expired
-| `UserIsAlreadyVerified` | Email already verified
-| `UserHasNoEMailAddress` | No email on account
-| `ContactAlreadyAdded` | Contact already exists
-| `CannotAddYourselfAsContact` | Self-contact attempt
-| `ContactLinkExpired` | Contact share link expired
-| `ListIsOwnedByBlockedUser` | List owner is blocked
-| `NoProfilePictureFound` | No profile picture uploaded
-| `AccountAuthenticationFailed` | OAuth validation failed
-| `ListShareLinkExpired` | List share link expired
-| `ListAlreadyAdded` | List already in user's collection
-| `ListUpdateFailed` | List update operation failed
+| `syncId` | string (GUID) | List identity
+| `lastChangeServerTime` | string (UTC date-time) | Updated on every list mutation
 |===
+
+[[picture-last-change]]
+=== UserPictureLastChangeTimeDTO
+
+[source,json]
+----
+{
+  "userId": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "transformationLastChangeTime": "2026-12-12T10:30:00Z",
+  "imageFileLastChangeTime": "2026-12-12T08:00:00Z"
+}
+----
+
+[cols="2,1,3", options="header"]
+|===
+| Field | Type | Description
+
+| `userId` | string (GUID) | User whose picture metadata is reported
+| `transformationLastChangeTime` | string (UTC date-time) | Last crop/scale/rotation change
+| `imageFileLastChangeTime` | string (UTC date-time) | Last image-file upload
+|===
+
+[[image-info]]
+=== ImageInfo
+
+[source,json]
+----
+{
+  "id": "c1d2e3f4-a5b6-7890-cdef-1234567890ab",
+  "x": 50,
+  "y": 30,
+  "scale": 1.5,
+  "rotation": 0.0,
+  "lastChangeTransformationTime": "2026-12-12T10:30:00Z",
+  "lastChangeImageFileTime": "2026-12-11T08:00:00Z"
+}
+----
+
+[cols="2,1,3", options="header"]
+|===
+| Field | Type | Description
+
+| `id` | string | Database identity of the image metadata
+| `x` | integer | Horizontal crop offset, -100000 through 100000
+| `y` | integer | Vertical crop offset, -100000 through 100000
+| `scale` | number (double) | Finite value greater than 0 and at most 100
+| `rotation` | number (double) | Finite value with absolute value at most 1000
+| `lastChangeTransformationTime` | string (UTC date-time) | Set by the server when the transformation changes
+| `lastChangeImageFileTime` | string (UTC date-time) | Set by the server when the file is uploaded
+|===
+
+[[image-transformation]]
+=== ImageTransformationDTO
+
+The body of `POST /users/profile_picture_transformation` and the optional `jsonString` metadata of
+the profile-picture upload.
+
+[source,json]
+----
+{
+  "x": 60,
+  "y": 40,
+  "scale": 2.0,
+  "rotation": 90.0
+}
+----
+
+[cols="1,1,3", options="header"]
+|===
+| Field | Type | Description
+
+| `x` | integer | Horizontal crop offset, -100000 through 100000
+| `y` | integer | Vertical crop offset, -100000 through 100000
+| `scale` | number (double) | Greater than 0 and at most 100
+| `rotation` | number (double) | Absolute value at most 1000
+|===
+
+=== Request DTOs and Tuple Shapes
+
+[cols="2,3", options="header"]
+|===
+| Endpoint | Request shape
+
+| `POST /users/authenticate` | `{ "id": "...", "email": "...", "password": "..." }`; at least `id` or `email` is required
+| `POST /users/register` | `{ "eMail": "...", "firstName": "...", "lastName": "...", "username": "...", "password": "..." }`; `eMail` and `password` required
+| `POST /users/register_apple` | `[ AppleAccount, password ]`
+| `POST /users/register_google` | `[ GoogleUser, accessToken, password ]`
+| `POST /users/register_facebook` | `[ FacebookProfile, accessToken, password ]`
+| `PATCH /users/user` | Partial `User`: `{ "eMail": "...", "firstName": "...", "lastName": "...", "username": "...", "colorArgb": 42 }`
+| `PATCH /users/password` | A JSON string: `"NewPassword123!"`
+| `POST /users/contact`, `PATCH /users/contact` | `{ "user": { "id": "..." } or { "eMail": "..." }, "type": "AllowSharing" }`
+| `POST /users/contact_share_id` | `[ contactShareId ]`
+| `POST /users/register_fcm_token`, `POST /users/unregister_fcm_token` | `[ fcmToken ]`
+| `POST /shopping/list`, `PATCH /shopping/list` | A <<shopping-list>> object
+| `PATCH /shopping/item` | `{ "shoppingListId": "...", "oldItemName": "...", "newItem": GenericItem }`
+| `DELETE /shopping/item` | `{ "shoppingListId": "...", "itemName": "..." }`
+| `PATCH /shopping/product` | `{ "shoppingListId": "...", "newProduct": GenericProduct }`
+| `PATCH /shopping/listproperty` | `[ listId, "Date" or "Notes", propertyValue ]`
+| `PUT /shopping/listpermission` | `[ targetUserId, listId, permissionName ]`; `targetUserId` is a user id, not an email
+| `POST /shopping/list_share_id` | `[ listShareId ]`
+| `POST /shopping/test_firebase_push_message` | `[ registrationToken, messageBody ]`
+| `POST /rp/requestcode` | `[ email ]`
+| `POST /rp/codevalid` | `[ email, code ]`
+| `POST /rp/resetpassword` | `[ email, code, newPassword ]`
+|===
+
+`AppleAccount` fields: `email`, `name`, `identityToken`, `authorizationCode`, `realUserStatus`,
+`userId`. `GoogleUser` fields: `id`, `name`, `givenName`, `familyName`, `email`, `picture`.
+`FacebookProfile` fields use the provider names `email`, `id`, `last_name`, `first_name`.
 
 '''
+
+== Endpoint Reference
+
+Every path below is case-insensitive in ASP.NET Core routing. Request examples use the response
+casing (`eMail`) except where the original client contract uses another spelling; request
+deserialization accepts both.
 
 == Users Controller (`/users`)
 
 === `HEAD /users/test` -- Health Check
 
-No request or response body. Returns `200 OK` if the server is reachable.
+Anonymous. No request or response body. Returns `200 OK` when the API is reachable.
 
-=== `POST /users/authenticate` -- Authenticate User
+=== `POST /users/authenticate` -- Authenticate
 
-icon:unlock[] Anonymous
+Anonymous; rate-limited to 30 requests/minute.
 
 .Request
 [source,json]
@@ -237,42 +712,32 @@ icon:unlock[] Anonymous
 }
 ----
 
-NOTE: Provide either `id` or `email` -- the server uses whichever is present.
+Supply either `id` or `email`; if both are present, `id` is tried first, then `email`.
 
 .Response `200 OK`
-[source,json]
-----
-{
-  "id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-  "email": "user@example.com",
-  "firstName": "Alice",
-  "lastName": "Smith",
-  "username": "alice_s",
-  "externalId": null,
-  "colorArgb": null,
-  "passwordHash": null,
-  "salt": null,
-  "role": "user",
-  "token": "eyJhbGciOiJIUzI1NiIs...",
-  "isVerified": true
-}
-----
+Returns an <<authenticated-user-response>> with a 30-day JWT. All successful authentications also
+store the new token on the user record.
 
-.Error `400 Bad Request`
-[source,json]
-----
-{ "message": "PasswordIncorrect" }
-----
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
 
-=== `POST /users/register` -- Register User
+| 400 | `{ "message": "Id or password is incorrect" }` | Missing body, both `id` and `email` missing, unknown account, or wrong password
+| 400 | Problem Details | Malformed JSON or a non-object body
+| 429 | empty | Rate limit exceeded
+|===
 
-icon:unlock[] Anonymous
+=== `POST /users/register` -- Register
+
+Anonymous; rate-limited. Creates a local account, sends a verification email, and returns the user
+without a token.
 
 .Request
 [source,json]
 ----
 {
-  "email": "newuser@example.com",
+  "eMail": "newuser@example.com",
   "firstName": "Bob",
   "lastName": "Jones",
   "username": "bob_j",
@@ -280,14 +745,29 @@ icon:unlock[] Anonymous
 }
 ----
 
+`eMail` and `password` are required. Password length must be 8-256 characters. `firstName`,
+`lastName`, and `username` are optional.
+
 .Response `200 OK`
-Returns a full <<User>> object with `token` set and `isVerified: false`.
+Returns a <<user-response>> with `isVerified: false`. The response has no `token`; call
+`POST /users/authenticate` afterwards.
 
-Side effects: Sends a verification email to the provided address.
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
 
-=== `POST /users/register_apple` -- Register via Apple Sign-In
+| 400 | `{ "message": "InvalidRequest" }` | Missing `eMail` or `password`
+| 400 | `{ "message": "EMailInvalid" }` | Invalid email address
+| 400 | `{ "message": "PasswordInvalid" }` | Password shorter than 8 or longer than 256 characters
+| 409 | `{ "message": "EMailInUse" }` | Email already registered
+| 400 | `{ "message": "Not registered" }` | `AddUser` returned false (practically unreachable)
+| 429 | empty | Rate limit exceeded
+|===
 
-icon:unlock[] Anonymous
+=== `POST /users/register_apple` -- Register via Apple
+
+Anonymous; rate-limited.
 
 .Request
 [source,json]
@@ -309,20 +789,34 @@ icon:unlock[] Anonymous
 |===
 | Field | Type | Description
 
-| `email` | string | May be Apple Private Relay address
-| `name` | string | User's full name (only available on first sign-in)
+| `email` | string | May be an Apple Private Relay address
+| `name` | string | Full name; Apple only supplies it on first sign-in
 | `identityToken` | string | Apple JWT identity token
 | `authorizationCode` | string | Apple authorization code
 | `realUserStatus` | string | `likely`, `unlikelyNft`, or `unknown`
-| `userId` | string | Apple user ID (unique per app)
+| `userId` | string | Apple user id, unique per app
 |===
 
 .Response `200 OK`
-Returns a <<User>> object with `externalId` set to the Apple user ID and `isVerified: true`.
+Returns a <<user-response>> with `isVerified: true` and no token. The Apple user id is stored as the
+internal `externalId`, not exposed in the response.
 
-=== `POST /users/register_google` -- Register via Google Sign-In
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
 
-icon:unlock[] Anonymous
+| 400 | `{ "message": "InvalidRequest" }` | Missing account or password
+| 400 | `{ "message": "PasswordInvalid" }` | Weak password
+| 400 | `{ "message": "EMailInvalid" }` | The provider account has no valid email address
+| 401 | `{ "message": "AccountAuthenticationFailed" }` | Apple token validation failed
+| 400 | `{ "message": "SomethingWentWrong" }` | User could not be created
+| 429 | empty | Rate limit exceeded
+|===
+
+=== `POST /users/register_google` -- Register via Google
+
+Anonymous; rate-limited.
 
 .Request
 [source,json]
@@ -342,11 +836,14 @@ icon:unlock[] Anonymous
 ----
 
 .Response `200 OK`
-Returns a <<User>> object with `externalId` set to the Google user ID.
+Returns a <<user-response>> with `isVerified: true` and no token. The Google id is stored as the
+internal `externalId`.
 
-=== `POST /users/register_facebook` -- Register via Facebook Sign-In
+.Errors are the same as for `register_apple`.
 
-icon:unlock[] Anonymous
+=== `POST /users/register_facebook` -- Register via Facebook
+
+Anonymous; rate-limited.
 
 .Request
 [source,json]
@@ -364,126 +861,166 @@ icon:unlock[] Anonymous
 ----
 
 .Response `200 OK`
-Returns a <<User>> object with `externalId` set to the Facebook user ID.
+Returns a <<user-response>> with `isVerified: true` and no token. The Facebook id is stored as the
+internal `externalId`.
 
-=== `PATCH /users/user` -- Update User Profile
+.Errors are the same as for `register_apple`.
 
-icon:lock[] Authenticated
+=== `PATCH /users/user` -- Update Own Profile
 
-.Request
+Authenticated. Applies only the non-null/non-empty fields it recognizes:
+
 [source,json]
 ----
 {
   "firstName": "Alice",
   "lastName": "Johnson",
   "username": "alice_johnson",
-  "email": "newemail@example.com",
+  "eMail": "newemail@example.com",
   "colorArgb": -16776961
 }
 ----
 
-NOTE: Only provided (non-null) fields are updated. `passwordHash`, `salt`, and `role` are ignored.
+`id`, `passwordHash`, `salt`, `token`, `role`, `externalId`, and `isVerified` are ignored. A changed
+email is validated, must not be in use, and sets `isVerified` to `false`. The change does *not* send
+a new verification email; call `POST /verify/resendVerificationEMail` afterwards. An empty object
+is a valid no-op.
 
 .Response
-`200 OK` with no body.
+`200 OK`, empty body.
 
-=== `PATCH /users/password` -- Update Password
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
 
-icon:lock[] Authenticated
+| 400 | `{ "message": "InvalidRequest" }` | Missing/null body
+| 400 | Problem Details | Malformed JSON
+| 400 | `{ "message": "EMailInvalid" }` | New email invalid
+| 409 | `{ "message": "EMailInUse" }` | New email already registered
+| 404 | `{ "message": "UserNotFound" }` | Token refers to a deleted user
+| 400 | `SomethingWentWrong` (text/plain) | Update service returned false
+|===
 
-.Request
+=== `PATCH /users/password` -- Update Own Password
+
+Authenticated. The body is a JSON string, not an object:
+
 [source,json]
 ----
 "myNewSecurePassword"
 ----
 
-NOTE: The body is a plain JSON string (not an object). Passwords must be 8-256 characters. The
-password is hashed server-side using PBKDF2 with SHA-512 and a 16-byte random salt.
+Passwords are hashed server-side with PBKDF2-SHA512 and a random salt. The current password is not
+required. Length must be 8-256 characters.
 
 .Response
-`200 OK` with no body.
+`200 OK`, empty body.
 
-=== `DELETE /users/user` -- Delete Account
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
 
-icon:lock[] Authenticated
+| 400 | `{ "message": "InvalidRequest" }` | Missing/null body, or valid JSON that is not a string
+| 400 | Problem Details | Malformed JSON
+| 400 | `{ "message": "PasswordInvalid" }` | Blank, shorter than 8, or longer than 256 characters
+| 404 | `{ "message": "UserNotFound" }` | Token refers to a deleted user
+| 400 | `SomethingWentWrong` (text/plain) | Update service returned false
+|===
 
-No request body. Returns `200 OK`.
+=== `DELETE /users/user` -- Delete Own Account
 
-Side effects: Removes all contacts (bidirectional), all list permissions. Does **not** delete owned lists.
+Authenticated. No request body. Deletes contacts, alternative passwords, FCM tokens, email/reset
+tokens, list permissions, and profile-picture data. Lists that still have other members remain;
+lists left with no permissions are deleted.
 
-=== `GET /users/\{id}` -- Get User By ID
+.Response
+`200 OK`, empty body.
 
-icon:lock[] Authenticated
+.Errors: `404 { "message": "UserNotFound" }` if the token refers to a deleted user;
+`400 SomethingWentWrong` (text/plain) if deletion failed.
+
+=== `GET /users/{id}` -- Get User By Id
+
+Authenticated. A non-admin caller may only request their own id.
 
 .Response `200 OK`
-[source,json]
-----
-{
-  "id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-  "email": "user@example.com",
-  "firstName": "Alice",
-  "lastName": "Smith",
-  "username": "alice_s",
-  "externalId": null,
-  "colorArgb": -16776961,
-  "role": "user",
-  "isVerified": true
-}
-----
+Returns a <<user-response>>. Never includes a token or role.
 
-NOTE: Only accessible to the user themselves or admin role. `passwordHash` and `salt` are excluded.
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
+
+| 403 | empty | Requested id is not the caller's id and the caller is not an admin
+| 404 | Problem Details | Admin requested a missing user, or a deleted user's token requested its own id
+|===
+
+NOTE: For a non-admin, the `403` check happens before the existence check, so probing another
+user's id returns `403` whether or not that user exists.
 
 === `POST /users/contact` -- Add Contact
 
-icon:lock[] Authenticated
+Authenticated. Adds a one-way contact entry from the caller to the target user.
 
-.Request
 [source,json]
 ----
 {
   "user": {
     "id": "b2c3d4e5-f6a7-8901-bcde-f23456789012",
-    "email": "friend@example.com",
-    "firstName": "Bob",
-    "lastName": "Jones",
-    "username": "bob_j",
-    "colorArgb": null,
-    "role": "user",
-    "isVerified": true
+    "eMail": "friend@example.com"
   },
   "type": "Default"
 }
 ----
 
-.UserContactType Enum Values
-[cols="1,2", options="header"]
-|===
-| Value | Description
-
-| `Default` | Standard contact (no sharing by default)
-| `AllowSharing` | User allows list sharing with this contact
-| `Ignored` | Contact is blocked; their lists are hidden
-|===
+`user.id` or `user.eMail` identifies the target; other fields in `user` are ignored. `type` is a
+`UserContactType` name or number: `Default` (0), `AllowSharing` (1), or `Ignored` (2).
 
 .Response
-`200 OK` with no body. Creates a bidirectional contact relationship.
+`200 OK`, empty body.
+
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
+
+| 400 | `{ "message": "InvalidRequest" }` | Missing `user`, invalid `type`, or missing id/email
+| 404 | `{ "message": "UserNotFound" }` | Target user does not exist
+| 400 | `{ "message": "CannotAddYourselfAsContact" }` | Target is the caller
+| 400 | `{ "message": "ContactAlreadyAdded" }` | Contact already exists; use `PATCH` to change the type
+|===
 
 === `PATCH /users/contact` -- Update Contact
 
-icon:lock[] Authenticated
-
-Same request format as <<Add Contact>>. Updates the `type` field.
-
-=== `DELETE /users/contact/\{userId}` -- Remove Contact
-
-icon:lock[] Authenticated
+Authenticated. Same request shape as `POST /users/contact`. Updates the `type` if the contact
+exists, otherwise creates it.
 
 .Response
-`200 OK` with no body.
+`200 OK`, empty body. Errors are the same as `POST /users/contact`, except an existing contact is
+updated instead of producing `ContactAlreadyAdded`.
 
-=== `GET /users/contacts` -- Get All Contacts
+=== `DELETE /users/contact/{userId}` -- Remove Contact
 
-icon:lock[] Authenticated
+Authenticated.
+
+.Response
+`200 OK`, empty body.
+
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
+
+| 404 | `{ "message": "UserNotFound" }` | Target user does not exist
+| 400 | `ContactNotFound` (text/plain) | No contact relationship exists
+|===
+
+=== `GET /users/contacts` -- Get Contacts
+
+Authenticated. Returns only entries where the caller is the source; adding a contact does not
+automatically create the reverse entry.
 
 .Response `200 OK`
 [source,json]
@@ -492,125 +1029,126 @@ icon:lock[] Authenticated
   {
     "user": {
       "id": "b2c3d4e5-f6a7-8901-bcde-f23456789012",
-      "email": "friend@example.com",
+      "eMail": "friend@example.com",
       "firstName": "Bob",
       "lastName": "Jones",
       "username": "bob_j",
       "colorArgb": -65536,
-      "role": "user",
-      "token": null,
       "isVerified": true
     },
-    "type": "AllowSharing"
+    "type": 1
   }
 ]
 ----
 
-=== `POST /users/generate_share_id` -- Generate Contact Share ID
+See <<user-contact-response>>. `type` is numeric in responses.
 
-icon:lock[] Authenticated
+=== `POST /users/generate_share_id` -- Generate Contact Share Id
 
-.Response `200 OK`
-[source,json]
-----
-"abc123def456..."
-----
-
-Returns a plain string token. Expires after **2 days**.
-
-=== `POST /users/contact_share_id` -- Add Contact By Share ID
-
-icon:lock[] Authenticated
-
-.Request
-[source,json]
-----
-["abc123def456..."]
-----
-
-NOTE: Request is a JSON array (tuple) containing a single string.
+Authenticated. No request body.
 
 .Response `200 OK`
-Returns the contact's <<User>> object (without password).
+A bare `text/plain` share token, without JSON quotes:
+
+[source]
+----
+VJhnV7FzzFfa3dijhnzyrdXMxnlvgFNN
+----
+
+The token expires after 2 days; calling the endpoint again extends the expiry.
+
+.Errors: `404 { "message": "UserNotFound" }` if the caller no longer exists.
+
+=== `POST /users/contact_share_id` -- Add Contact By Share Id
+
+Authenticated. Adds the caller and the share-id owner to each other's contacts.
+
+[source,json]
+----
+["VJhnV7FzzFfa3dijhnzyrdXMxnlvgFNN"]
+----
+
+.Response `200 OK`
+Returns the target owner as a <<user-response>>.
 
 .Errors
-[source,json]
-----
-{ "message": "CannotAddYourselfAsContact" }
-{ "message": "ContactLinkExpired" }
-{ "message": "UserNotFound" }
-----
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
 
-=== `GET /users/contact_share_id/\{contactShareId}` -- Get User By Share ID
+| 400 | `{ "message": "InvalidRequest" }` | Blank share id
+| 404 | `{ "message": "UserNotFound" }` | Share id is unknown
+| 400 | `{ "message": "ContactLinkExpired" }` | Share id is older than 2 days
+| 400 | `{ "message": "CannotAddYourselfAsContact" }` | The share id belongs to the caller
+| 400 | `{ "message": "ContactAlreadyAdded" }` | The caller already added this contact
+|===
 
-icon:unlock[] Anonymous
+=== `GET /users/contact_share_id/{contactShareId}` -- Resolve Contact Share Id
 
-.Response `200 OK`
-Returns the <<User>> object associated with the share ID.
+Authenticated. Returns the share-id owner as a <<user-response>>. This endpoint is *not* anonymous.
+
+.Errors: `404 { "message": "UserNotFound" }` for an unknown token;
+`400 { "message": "ContactLinkExpired" }` for an expired token.
 
 === `POST /users/register_fcm_token` -- Register FCM Token
 
-icon:lock[] Authenticated
+Authenticated. Adds an FCM registration token for the current user. A user may have multiple tokens
+(one per device); registering an existing token is a no-op.
 
-.Request
 [source,json]
 ----
 ["dGhpcyBpcyBhIGZjbSB0b2tlbg..."]
 ----
 
 .Response
-`200 OK` with no body. Replaces any previous FCM token for this user.
+`200 OK`, empty body.
+
+.Errors: `400 { "message": "InvalidRequest" }` for a blank token or one longer than 4096
+characters; `404 { "message": "UserNotFound" }` if the caller no longer exists.
 
 === `POST /users/unregister_fcm_token` -- Unregister FCM Token
 
-icon:lock[] Authenticated
-
-.Request
-[source,json]
-----
-["dGhpcyBpcyBhIGZjbSB0b2tlbg..."]
-----
+Authenticated. Same request shape as register.
 
 .Response
-`200 OK` with no body.
+`200 OK`, empty body even if the token was not registered.
+
+.Errors: `400 { "message": "InvalidRequest" }` for a blank token;
+`404 { "message": "UserNotFound" }` if the caller no longer exists.
 
 === `POST /users/profile_picture` -- Upload Profile Picture
 
-icon:lock[] Authenticated
+Authenticated. `multipart/form-data` request with these parts:
 
-Content-Type: `multipart/form-data`
-
-[cols="1,1,2", options="header"]
+[cols="1,1,3", options="header"]
 |===
 | Part | Type | Description
 
-| `file` | binary image | The profile picture image. Supported types: `image/jpeg`, `image/png`, `image/gif`, `image/webp`, `image/heic`, `image/heif`, `image/bmp`; maximum 5 MiB.
-| `jsonString` | string | Optional JSON-encoded <<ImageInfo>> object; when omitted, the upload timestamps are set automatically
+| `file` | binary | Required image. Allowed content types: `image/jpeg`, `image/png`, `image/gif`, `image/webp`, `image/heic`, `image/heif`, `image/bmp`. Maximum 5 MiB.
+| `jsonString` | string | Optional JSON object with `x`, `y`, `scale`, `rotation` (an <<image-transformation>>). Other `ImageInfo` fields are ignored.
 |===
 
 The server stamps `lastChangeImageFileTime` and `lastChangeTransformationTime` itself; timestamps
-in `jsonString` are ignored. Invalid types, oversized files, or malformed metadata return
-`400 Bad Request`.
-
-.ImageInfo JSON
-[source,json]
-----
-{
-  "x": 50,
-  "y": 30,
-  "scale": 1.5,
-  "rotation": 0.0
-}
-----
+supplied in `jsonString` may not spoof freshness. The upload replaces any existing picture.
 
 .Response
-`200 OK` with no body.
+`200 OK`, empty body.
 
-=== `POST /users/profile_picture_transformation` -- Update Picture Transform
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
 
-icon:lock[] Authenticated
+| 400 | `{ "message": "ProfilePictureInvalid" }` | Missing/empty file, unsupported type, file over 5 MiB (while the multipart body is still under 6 MiB), malformed metadata, or invalid transformation
+| 400 | Problem Details | Multipart body exceeds the 6 MiB form limit; the `errors` object contains the form-read message
+| 415 | Problem Details | Request content type is not `multipart/form-data`
+| 404 | `{ "message": "UserNotFound" }` | Caller no longer exists
+|===
 
-.Request
+=== `POST /users/profile_picture_transformation` -- Update Picture Transformation
+
+Authenticated. Updates only the crop/scale/rotation; the image file and its timestamp are unchanged.
+
 [source,json]
 ----
 {
@@ -622,17 +1160,31 @@ icon:lock[] Authenticated
 ----
 
 .Response
-`200 OK` with no body.
+`200 OK`, empty body.
+
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
+
+| 400 | `{ "message": "InvalidRequest" }` | Missing/null body
+| 400 | `{ "message": "ProfilePictureInvalid" }` | Values outside the allowed ranges
+| 400 | `{ "message": "NoProfilePictureFound" }` | The user has no uploaded picture
+| 404 | `{ "message": "UserNotFound" }` | Caller no longer exists
+|===
 
 === `DELETE /users/profile_picture` -- Delete Profile Picture
 
-icon:lock[] Authenticated
+Authenticated. No request body.
 
-No body. Returns `200 OK`.
+.Response
+`200 OK`, empty body even if no picture existed. `404 { "message": "UserNotFound" }` if the caller
+no longer exists.
 
-=== `GET /users/profile_picture_lastchange` -- Get Picture Timestamps
+=== `GET /users/profile_picture_lastchange` -- Picture Timestamps
 
-icon:lock[] Authenticated
+Role `user`. Returns timestamps for the caller, their contacts, and users who share a list with them,
+but only for users that have a picture.
 
 .Response `200 OK`
 [source,json]
@@ -640,65 +1192,77 @@ icon:lock[] Authenticated
 [
   {
     "userId": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-    "transformationLastChangeTime": "2024-03-15T10:30:00Z",
-    "imageFileLastChangeTime": "2024-03-14T08:00:00Z"
-  },
-  {
-    "userId": "b2c3d4e5-f6a7-8901-bcde-f23456789012",
-    "transformationLastChangeTime": "2024-02-20T15:45:00Z",
-    "imageFileLastChangeTime": "2024-02-20T15:45:00Z"
+    "transformationLastChangeTime": "2026-12-12T10:30:00Z",
+    "imageFileLastChangeTime": "2026-12-12T08:00:00Z"
   }
 ]
 ----
 
-Returns timestamps for all associated users (contacts + users in shared lists).
+An empty array is valid. See <<picture-last-change>>.
 
-=== `GET /users/profile_picture_info/\{userId}` -- Get Picture Info
+.Errors: `400 { "message": "Not Found" }` if the service returns null (not expected);
+`404 { "message": "UserNotFound" }` if the caller no longer exists.
 
-icon:lock[] Authenticated
+=== `GET /users/profile_picture_info/{userId}` -- Picture Info
+
+Role `user` or `admin`. Returns the caller's own info, or a user associated with the caller (contact
+or shared list); admins bypass the association check.
 
 .Response `200 OK`
-[source,json]
-----
-{
-  "id": "img-001",
-  "x": 50,
-  "y": 30,
-  "scale": 1.5,
-  "rotation": 0.0,
-  "lastChangeTransformationTime": "2024-03-15T10:30:00Z",
-  "lastChangeImageFileTime": "2024-03-14T08:00:00Z"
-}
-----
+An <<image-info>> object.
 
-Returns `403` if the caller is not associated with the target user and `404` if the user does not
-exist or has no profile picture.
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
 
-=== `GET /users/profile_picture/\{userId}` -- Download Profile Picture
+| 404 | Problem Details | User does not exist
+| 403 | empty | Caller is not associated with the user
+| 404 | Problem Details | User exists but has no profile picture
+|===
 
-icon:lock[] Authenticated
+=== `GET /users/profile_picture/{userId}` -- Download Picture
 
-Returns the stored image bytes directly, with the content type recorded during upload. This is a
-binary response, not JSON. `Cache-Control: no-store` and `X-Content-Type-Options: nosniff` are set.
-Returns `403` if the caller is not associated with the target user and `404` if the user does not
-exist or has no profile picture.
+Role `user` or `admin`. Returns raw image bytes with the content type recorded at upload. The
+response sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. It does not redirect.
+
+.Errors: `404` Problem Details for an unknown user or no picture; `403` empty when the caller is not
+associated and is not an admin.
 
 '''
 
 == Shopping Controller (`/shopping`)
 
-=== `POST /shopping/list` -- Create Shopping List
+=== `GET /shopping/list/{syncId}` -- Get List
 
-icon:lock[] Authenticated (Role: User)
+Role `user`. Requires `Read` permission.
+
+.Response `200 OK`
+The full <<shopping-list>>, including `productList` in display order.
+
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
+
+| 404 | `{ "message": "ListNotFound" }` | No list with that `syncId`
+| 403 | `{ "message": "MissingListPermission" }` | Caller lacks `Read`
+| 400 | `{ "message": "ListIsOwnedByBlockedUser" }` | Caller marked the owner as `Ignored`
+|===
+
+=== `POST /shopping/list` -- Create List
+
+Role `user`. The server always assigns a new `syncId`; a supplied `syncId` that already exists
+produces `ListAlreadyAdded`. `name` must be non-blank and every supplied product must have a
+non-blank `item.name`.
 
 .Request
 [source,json]
 ----
 {
-  "syncId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
   "name": "Birthday Party",
   "category": "Party",
-  "dateString": "2024-04-20T00:00:00",
+  "dateString": "2026-04-20T00:00:00",
   "notes": "Surprise party for Carol",
   "productList": [
     {
@@ -719,114 +1283,97 @@ icon:lock[] Authenticated (Role: User)
 ----
 
 .Response `200 OK`
-Returns the created <<ShoppingList>> object.
+Returns the created <<shopping-list>> with the assigned `syncId` and the normalized `productList`.
+Duplicate item names keep the first occurrence. The caller becomes owner and receives `All`
+permission.
 
-.Side Effects
-* User becomes **owner** of the list
-* User receives `All` permission
-* `lastChangeServerTime` is set to current UTC time
-* The list, its item rows and the owner's permission are inserted in one transaction
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
 
-=== `PATCH /shopping/list` -- Update Shopping List
+| 400 | `{ "message": "InvalidRequest" }` | Blank name or blank product item name
+| 400 | `ListAlreadyAdded` (text/plain) | Supplied `syncId` already exists
+| 404 | `{ "message": "UserNotFound" }` | Caller no longer exists
+|===
 
-icon:lock[] Authenticated
+=== `PATCH /shopping/list` -- Replace List Content
 
-.Request
-Same format as <<Create Shopping List>> -- provide the full <<ShoppingList>> object with the `syncId` of the list to update.
+Authenticated (any role matching the class policy); requires `Write` permission. The request is the
+full <<shopping-list>> and must contain the `syncId` of an existing list. This is a whole-list
+replacement: omitted items are deleted, the payload order becomes the new item order, and duplicate
+names keep the first occurrence.
 
 .Response
-`200 OK` with no body.
+`200 OK`, empty body.
 
-=== `GET /shopping/list/\{syncID}` -- Get Shopping List
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
 
-icon:lock[] Authenticated (Role: User)
+| 400 | `{ "message": "InvalidRequest" }` | Blank `syncId` or blank product item name
+| 404 | `{ "message": "ListNotFound" }` | No list with that `syncId`
+| 403 | `{ "message": "MissingListPermission" }` | Caller lacks `Write`
+| 400 | `ListUpdateFailed` (text/plain) | Service returned false
+|===
 
-.Response `200 OK`
-Returns the full <<ShoppingList>> object.
+=== `DELETE /shopping/list/{syncId}` -- Delete or Leave List
 
-=== `DELETE /shopping/list/\{syncId}` -- Delete Shopping List
+Role `user`. Query parameter:
 
-icon:lock[] Authenticated (Role: User)
-
-.Query Parameters
-[cols="1,1,1,2", options="header"]
+[cols="1,1,1,3", options="header"]
 |===
 | Parameter | Type | Default | Description
 
-| `deleteForEveryone` | boolean | `false` | If `true`, deletes the list for all users (requires Delete permission). If `false`, only removes the current user's permission.
+| `deleteForEveryone` | boolean | `false` | `true` deletes the list for all members and requires `Delete`; `false` removes only the caller's permission, deleting the list if it was the last member
 |===
 
 .Response
-`200 OK` with no body.
+`200 OK`, empty body.
 
-=== `GET /shopping/list_lastchange/\{syncID}` -- Get List Last Change Time
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
 
-icon:lock[] Authenticated (Role: User)
+| 404 | `{ "message": "ListNotFound" }` | No list with that `syncId`
+| 403 | `{ "message": "MissingListPermission" }` | Caller lacks `Delete` for `deleteForEveryone=true`
+| 400 | `{ "message": "ListNotFound" }` | The controller received `false` from the service (for example, the caller had no permission to remove)
+|===
 
-.Response `200 OK`
-[source,json]
-----
-{
-  "syncId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
-  "lastChangeServerTime": "2024-03-15T14:22:00Z"
-}
-----
+=== `GET /shopping/list_lastchange/{syncId}` -- List Last Change
 
-Useful for checking if a list has been updated without downloading the full content.
-
-=== `GET /shopping/lists` -- Get All User's Lists
-
-icon:lock[] Authenticated (Role: User)
+Role `user`. Requires `Read`.
 
 .Response `200 OK`
-[source,json]
-----
-[
-  {
-    "syncId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
-    "name": "Weekly Groceries",
-    "category": "Food",
-    "dateString": "",
-    "notes": "",
-    "productList": [...]
-  },
-  {
-    "syncId": "c89d1234-abcd-5678-ef01-234567890abc",
-    "name": "Hardware Store",
-    "category": "Home",
-    "dateString": "2024-03-20T00:00:00",
-    "notes": "Check aisle 5",
-    "productList": [...]
-  }
-]
-----
+A <<list-last-change>> object.
 
-NOTE: Excludes lists owned by blocked (Ignored) users. Only lists where the user has at least `Read` permission.
+.Errors: `404 { "message": "ListNotFound" }`; `403 { "message": "MissingListPermission" }`.
 
-=== `GET /shopping/lists_lastchange` -- Get All Lists Last Change Times
+=== `GET /shopping/lists` -- Get Accessible Lists
 
-icon:lock[] Authenticated (Role: User)
+Role `user`. Returns every list where the caller has at least `Read`, excluding lists whose owner
+the caller marked `Ignored`.
 
 .Response `200 OK`
-[source,json]
-----
-[
-  {
-    "syncId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
-    "lastChangeServerTime": "2024-03-15T14:22:00Z"
-  },
-  {
-    "syncId": "c89d1234-abcd-5678-ef01-234567890abc",
-    "lastChangeServerTime": "2024-03-14T09:10:00Z"
-  }
-]
-----
+An array of <<shopping-list>> objects, each with its full `productList`. An empty array is valid.
 
-=== `PATCH /shopping/item` -- Update Item in List
+.Errors: `400 { "message": "Not Found" }` if the service returns null (not expected).
 
-icon:lock[] Authenticated (Role: User)
+=== `GET /shopping/lists_lastchange` -- Get Accessible Lists' Last Change
 
-.Request
+Role `user`.
+
+.Response `200 OK`
+An array of <<list-last-change>> objects.
+
+.Errors: `400 { "message": "Not Found" }` if the service returns null (not expected).
+
+=== `PATCH /shopping/item` -- Rename or Update Item
+
+Role `user`. Requires `Write`.
+
 [source,json]
 ----
 {
@@ -844,14 +1391,27 @@ icon:lock[] Authenticated (Role: User)
 }
 ----
 
+If the name changes, the item's identity changes for future calls. Renaming onto an existing item
+name fails instead of creating a duplicate.
+
 .Response
-`200 OK` with no body.
+`200 OK`, empty body.
 
-=== `DELETE /shopping/item` -- Remove Item from List
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
 
-icon:lock[] Authenticated (Role: User)
+| 400 | `{ "message": "InvalidRequest" }` | Missing list id, old name, or new item name
+| 404 | `{ "message": "ListNotFound" }` | No such list
+| 403 | `{ "message": "MissingListPermission" }` | Caller lacks `Write`
+| 400 | `ItemNotFound` (text/plain) | Old item does not exist, or the new name collides
+|===
 
-.Request
+=== `DELETE /shopping/item` -- Remove Item
+
+Role `user`. Requires `Write`.
+
 [source,json]
 ----
 {
@@ -861,13 +1421,16 @@ icon:lock[] Authenticated (Role: User)
 ----
 
 .Response
-`200 OK` with no body.
+`200 OK`, empty body.
 
-=== `PATCH /shopping/product` -- Update Product in List
+.Errors: `400 { "message": "InvalidRequest" }`; `404 { "message": "ListNotFound" }`;
+`403 { "message": "MissingListPermission" }`; `400 ItemNotFound` (text/plain) if the item is absent.
 
-icon:lock[] Authenticated (Role: User)
+=== `PATCH /shopping/product` -- Add or Update Product
 
-.Request
+Role `user`. Requires `Write`. The product is identified by `newProduct.item.name`; if it does not
+exist it is appended to the list, otherwise its item metadata, `count`, and `checked` are updated.
+
 [source,json]
 ----
 {
@@ -889,26 +1452,45 @@ icon:lock[] Authenticated (Role: User)
 ----
 
 .Response
-`200 OK` with no body.
+`200 OK`, empty body.
+
+.Errors: `400 { "message": "InvalidRequest" }` for a missing list id or item name;
+`404 { "message": "ListNotFound" }`; `403 { "message": "MissingListPermission" }`;
+`400 ItemNotFound` (text/plain) if the service rejects the product.
 
 === `PATCH /shopping/listproperty` -- Change List Property
 
-icon:lock[] Authenticated
+Authenticated. Requires `Write` for properties that are persisted. The tuple order is
+`[listId, propertyName, propertyValue]`:
 
-.Request
 [source,json]
 ----
-["name", "f47ac10b-58cc-4372-a567-0e02b2c3d479", "Updated List Name"]
+["f47ac10b-58cc-4372-a567-0e02b2c3d479", "Notes", "Updated notes"]
 ----
 
-A JSON array (tuple) of `[propertyName, listId, newValue]`.
+Only `"Date"` and `"Notes"` are persisted. Other names (for example, the web client's
+`"IsEditModeEnabled"`) are deliberate no-ops that still return `200 OK`; they do not change the
+timestamp or emit a hub event. The no-op path returns before loading the list, so it also succeeds
+for an unknown list id or a caller without permission; the errors below apply only to `Date` and
+`Notes`.
 
 .Response
-`200 OK` with no body.
+`200 OK`, empty body.
 
-=== `GET /shopping/listpermission/\{listId}` -- Get All Permissions for List
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
 
-icon:lock[] Authenticated (Role: User)
+| 400 | `{ "message": "InvalidRequest" }` | Blank list id or property name
+| 404 | `{ "message": "ListNotFound" }` | No such list
+| 403 | `{ "message": "MissingListPermission" }` | Caller lacks `Write`
+| 400 | `ListUpdateFailed` (text/plain) | Service update failed
+|===
+
+=== `GET /shopping/listpermission/{listId}` -- List Permissions
+
+Role `user`. Requires `Read` on the list. Returns every member's user data and permission.
 
 .Response `200 OK`
 [source,json]
@@ -925,153 +1507,147 @@ icon:lock[] Authenticated (Role: User)
       "isVerified": true
     },
     "item2": "WriteAndModifyPermission"
-  },
-  {
-    "item1": {
-      "id": "b2c3d4e5-f6a7-8901-bcde-f23456789012",
-      "eMail": "bob@example.com",
-      "firstName": "Bob",
-      "lastName": "Jones",
-      "username": "bob_j",
-      "colorArgb": null,
-      "isVerified": true
-    },
-    "item2": "Read"
   }
 ]
 ----
 
-Returns one object per member, with the member under `item1` and the permission under `item2`
-(the tuple shape the clients deserialize).
+See <<list-permission-response>>.
 
-[[permission-types]]
-=== Permission Types
+.Errors: `404 { "message": "ListNotFound" }`; `403 { "message": "MissingListPermission" }`;
+`400 { "message": "Not Found" }` if the service returns null (not expected).
 
-The `ShoppingListPermissionType` is a flags enum. Values can be combined.
+=== `GET /shopping/listpermission` -- List Caller's Permissions
 
-[cols="1,1,2", options="header"]
-|===
-| Value | Binary | Description
-
-| `Undefined` | `00000` | No permissions
-| `Read` | `00001` | Can view the list
-| `Write` | `00011` | Can modify list items (includes Read)
-| `Delete` | `00100` | Can delete the list
-| `AddPermission` | `01000` | Can add permissions for other users
-| `ModifyPermission` | `11000` | Can modify/remove permissions (includes AddPermission)
-| `WriteAndAddPermission` | `01011` | Write + AddPermission
-| `WriteAndModifyPermission` | `11011` | Write + ModifyPermission
-| `All` | `11111` | Full access (Write + Delete + ModifyPermission)
-|===
-
-=== `GET /shopping/listpermission` -- Get User's Permissions to All Lists
-
-icon:lock[] Authenticated (Role: User)
+Role `user`.
 
 .Response `200 OK`
-[source,json]
-----
-[
-  ["f47ac10b-58cc-4372-a567-0e02b2c3d479", "WriteAndModifyPermission"],
-  ["c89d1234-abcd-5678-ef01-234567890abc", "Read"]
-]
-----
+An array of <<user-list-permission-entry>> objects. The entries are JSON objects with
+`item1`/`item2`, *not* nested arrays.
 
-Array of `[listId, permissionType]` tuples.
+.Errors: `400 { "message": "Not Found" }` if the service returns null (not expected).
 
-=== `GET /shopping/listpermission/\{listId}/\{userId}` -- Get User's Permission for Specific List
+=== `GET /shopping/listpermission/{listId}/{userId}` -- Get One Permission
 
-icon:lock[] Authenticated (Role: User)
+Role `user`. Requires `Read` on the list. The route `userId` is a user id, not an email.
 
 .Response `200 OK`
-[source,json]
+A bare `text/plain` permission name, without JSON quotes:
+
+[source]
 ----
-"WriteAndModifyPermission"
+WriteAndModifyPermission
 ----
 
-Returns a plain string with the permission type.
+.Errors: `400 { "message": "Not Found" }` if the target user has no permission;
+`404 { "message": "ListNotFound" }`; `403 { "message": "MissingListPermission" }`.
 
 === `PUT /shopping/listpermission` -- Add or Update Permission
 
-icon:lock[] Authenticated (Role: User)
+Role `user`. Tuple order is `[targetUserId, listId, permissionName]`:
 
-.Request
 [source,json]
 ----
 ["b2c3d4e5-f6a7-8901-bcde-f23456789012", "f47ac10b-58cc-4372-a567-0e02b2c3d479", "Write"]
 ----
 
-A JSON array (tuple) of `[targetUserId, shoppingListId, permissionType]`.
-
-Requires: The calling user must have at least `ModifyPermission` on the list.
-
-.Response
-`200 OK` with no body.
-
-=== `DELETE /shopping/listpermission/\{listId}/\{userId}` -- Remove Permission
-
-icon:lock[] Authenticated (Role: User)
+The target is identified by user id. A new permission requires `AddPermission`; changing an existing
+permission requires `ModifyPermission`; the caller cannot grant more than they hold. `Undefined` is
+invalid.
 
 .Response
-`200 OK` with no body.
-
-=== `POST /shopping/generate_share_id/\{listId}` -- Generate List Share ID
-
-icon:lock[] Authenticated
-
-.Response `200 OK`
-[source,json]
-----
-"xyz789share..."
-----
-
-Returns a shareable token string.
-
-=== `POST /shopping/list_share_id` -- Add List By Share ID
-
-icon:lock[] Authenticated
-
-.Request
-[source,json]
-----
-["xyz789share..."]
-----
-
-.Response `200 OK`
-[source,json]
-----
-"f47ac10b-58cc-4372-a567-0e02b2c3d479"
-----
-
-Returns the list's `syncId`. Grants `WriteAndModifyPermission` to the calling user.
+`200 OK`, empty body.
 
 .Errors
-[source,json]
-----
-{ "message": "ListNotFound" }
-{ "message": "ListShareLinkExpired" }
-{ "message": "ListAlreadyAdded" }
-----
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
 
-=== `GET /shopping/list_share_id/\{shareId}` -- Get List By Share ID
+| 400 | `{ "message": "InvalidRequest" }` | Missing tuple element, unknown permission name, or `Undefined`
+| 404 | `{ "message": "ListNotFound" }` | No such list
+| 403 | `{ "message": "MissingListPermission" }` | Caller lacks the required permission or attempted to grant more than they hold
+| 400 | `{ "message": "Permission Change not possible." }` | Target user does not exist or the service rejected the change
+|===
 
-icon:lock[] Authenticated
+=== `DELETE /shopping/listpermission/{listId}/{userId}` -- Remove Permission
+
+Role `user`. Removing another user's permission requires `ModifyPermission`; removing one's own is
+always allowed. If the last member is removed, the list is deleted.
+
+.Response
+`200 OK`, empty body.
+
+.Errors: `404 { "message": "ListNotFound" }`; `403 { "message": "MissingListPermission" }`;
+`400 { "message": "Deleting of permission not possible." }` if the target has no permission.
+
+=== `POST /shopping/generate_share_id/{listId}` -- Generate List Share Id
+
+Authenticated. Requires `AddPermission` on the list. No request body.
 
 .Response `200 OK`
-Returns the list's `syncId` as a plain string.
+A bare `text/plain` share token, without JSON quotes:
 
-=== `POST /shopping/test_firebase_push_message` -- Test FCM
+[source]
+----
+xY0RjPugOVgaZgPxePVN1Gkad5kEwuQG
+----
 
-icon:lock[] Authenticated (Role: Admin). Anonymous callers receive `401`; non-admin users receive
-`403`. The endpoint is intended for operational diagnostics only.
+The current implementation creates list share tokens with `DateTime.MaxValue` expiry, so they do not
+expire in practice.
 
-.Request
+.Errors: `404 { "message": "ListNotFound" }`; `403 { "message": "MissingListPermission" }`.
+
+=== `POST /shopping/list_share_id` -- Add List By Share Id
+
+Authenticated. The request is `[listShareId]`:
+
+[source,json]
+----
+["xY0RjPugOVgaZgPxePVN1Gkad5kEwuQG"]
+----
+
+If the caller has no permission on the list, the call grants `WriteAndAddPermission`. If the caller
+already has any permission on the list, it fails with `ListAlreadyAdded`.
+
+.Response `200 OK`
+The list's `syncId` as bare `text/plain`, without JSON quotes:
+
+[source]
+----
+f47ac10b-58cc-4372-a567-0e02b2c3d479
+----
+
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
+
+| 400 | `{ "message": "InvalidRequest" }` | Blank share id
+| 404 | `{ "message": "ListNotFound" }` | Unknown share id
+| 400 | `{ "message": "ListShareLinkExpired" }` | Share id expired (not expected with current token creation)
+| 400 | `{ "message": "ListAlreadyAdded" }` | Caller already has a permission on the list
+|===
+
+=== `GET /shopping/list_share_id/{shareId}` -- Resolve List Share Id
+
+Authenticated.
+
+.Response `200 OK`
+The list's `syncId` as bare `text/plain`.
+
+.Errors: `404 { "message": "ListNotFound" }` for an unknown share id;
+`400 { "message": "ListShareLinkExpired" }` for an expired share id.
+
+=== `POST /shopping/test_firebase_push_message` -- Send Test FCM Message
+
+Role `admin`. Tuple order is `[registrationToken, messageBody]`:
+
 [source,json]
 ----
 ["device-fcm-registration-token", "Hello from the server!"]
 ----
 
-.FCM Payload Sent
+The server sends a Firebase data message with:
+
 [source,json]
 ----
 {
@@ -1081,49 +1657,68 @@ icon:lock[] Authenticated (Role: Admin). Anonymous callers receive `401`; non-ad
 }
 ----
 
+.Response
+`200 OK`, empty body, if Firebase accepted the message.
+
+.Errors: `400 { "message": "InvalidRequest" }` for a blank registration token; `401` empty for
+anonymous callers; `403` empty for non-admins; `500 { "message": "SomethingWentWrong" }` if Firebase
+is unavailable or misconfigured.
+
 '''
 
 == Reset Password Controller (`/rp`)
 
+All `/rp` endpoints are anonymous and rate-limited to 30 requests/minute.
+
 === `POST /rp/requestcode` -- Request Reset Code
 
-icon:unlock[] Anonymous
-
-.Request
 [source,json]
 ----
 ["user@example.com"]
 ----
 
 .Response
-`200 OK` with no body. Sends a 6-digit code via email that expires after 15 minutes. The response
-is the same for known and unknown addresses so the endpoint cannot be used to enumerate accounts.
+`200 OK`, empty body. A 6-digit code valid for 15 minutes is emailed if the address exists and the
+mail can be sent. Known and unknown addresses produce the same response so the endpoint cannot
+enumerate accounts.
+
+.Errors: `400 { "message": "InvalidRequest" }` for a blank email or malformed tuple;
+`429` empty for rate limiting.
 
 === `POST /rp/codevalid` -- Validate Reset Code
 
-icon:unlock[] Anonymous
-
-.Request
 [source,json]
 ----
 ["user@example.com", "123456"]
 ----
 
 .Response
-`200 OK` with no body if the code is valid.
+`200 OK`, empty body, if the code exists and has not expired.
+
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
+
+| 400 | `{ "message": "PasswordResetCodeMissing" }` | Code is missing or does not match
+| 400 | `{ "message": "PasswordResetCodeExpired" }` | Code is older than 15 minutes
+| 400 | `{ "message": "InvalidRequest" }` | Malformed tuple
+|===
 
 === `POST /rp/resetpassword` -- Reset Password
 
-icon:unlock[] Anonymous
-
-.Request
 [source,json]
 ----
 ["user@example.com", "123456", "myNewSecurePassword"]
 ----
 
 .Response
-`200 OK` with no body. Password is updated immediately.
+`200 OK`, empty body, on success. The password is updated immediately and the reset token is
+cleared.
+
+.Errors: `400 { "message": "PasswordResetCodeMissing" }`; `400 { "message":
+"PasswordResetCodeExpired" }`; `400 { "message": "PasswordInvalid" }` if the new password is not
+8-256 characters; `400 { "message": "InvalidRequest" }` for a malformed tuple.
 
 '''
 
@@ -1131,49 +1726,128 @@ icon:unlock[] Anonymous
 
 === `POST /verify/resendVerificationEMail` -- Resend Verification
 
-icon:lock[] Authenticated
-
-No request body.
+Authenticated; rate-limited. No request body.
 
 .Response
-`200 OK` with no body.
+`200 OK`, empty body, if the email was sent.
 
-.Possible Errors
-[source,json]
-----
-{ "message": "UserIsAlreadyVerified" }
-{ "message": "UserHasNoEMailAddress" }
-----
+.Errors
+[cols="1,1,3", options="header"]
+|===
+| Status | Body | Cause
 
-=== `GET /verify/em/\{urlCode}` -- Verify Email
+| 400 | `{ "message": "UserIsAlreadyVerified" }` | Account is already verified
+| 400 | `{ "message": "UserHasNoEMailAddress" }` | Account has no email address
+| 400 | `{ "message": "SomethingWentWrong" }` | SMTP send failed
+| 404 | `{ "message": "UserNotFound" }` | Caller no longer exists
+|===
 
-icon:unlock[] Anonymous
+=== `GET /verify/em/{urlCode}` -- Verify Email
 
-Returns an HTML page (not JSON):
+Anonymous. Returns `200 OK` with `text/html` in all cases:
 
-.Success
 [source,html]
 ----
 <div>Successfully registered!</div>
 ----
 
-.Failure
+or, for an unknown/expired token or an internal error:
+
 [source,html]
 ----
 <div>Oops, something went wrong :(</div>
 ----
 
+Verification tokens are valid for 30 days.
+
 '''
 
 == SignalR Real-Time Messages
 
-The SignalR hub is available at `/shoppingserver/update`. All messages require JWT authentication.
+The hub is available at:
 
-For database-level details on how entities involved in these messages are persisted, see link:database-integration.adoc#entity-models[Entity Models].
+[source,http]
+----
+/shoppingserver/update?access_token=<jwt-token>
+----
+
+The `Authorization: Bearer` header also works. All hub connections require authentication.
+
+=== SignalR JSON Frames
+
+The hub uses the SignalR JSON protocol. A server-to-client event is an invocation frame:
+
+[source,json]
+----
+{
+  "type": 1,
+  "target": "ListUpdated",
+  "arguments": [
+    "{...PascalCase user JSON as a string...}",
+    "{...PascalCase list JSON as a string...}"
+  ]
+}
+----
+
+`type` `1` is an invocation, `target` is the event name, and `arguments` holds the positional
+values documented below. Server-to-client frames do not carry an `invocationId`. The initial
+handshake is the standard SignalR JSON handshake (`{"protocol":"json","version":1}`, answered with
+`{}`). The negotiate request/response is transport metadata produced by SignalR itself.
+
+=== Serialization of SignalR Payloads
+
+SignalR event arguments that contain JSON are *strings containing JSON*, not nested JSON objects.
+They are produced with Newtonsoft.Json, so their property names are *PascalCase*, unlike REST
+responses. The user JSON has this exact shape (security-sensitive fields are present but null):
+
+[source,json]
+----
+{
+  "Id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+  "EMail": "alice@example.com",
+  "FirstName": "Alice",
+  "LastName": "Smith",
+  "Username": "alice_s",
+  "ExternalId": null,
+  "ColorArgb": -16776961,
+  "PasswordHash": null,
+  "Salt": null,
+  "Token": null,
+  "IsVerified": true,
+  "ContactShareId": null
+}
+----
+
+`Role` is omitted entirely. The list JSON is:
+
+[source,json]
+----
+{
+  "SyncId": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+  "Name": "Weekly Groceries",
+  "Category": "Food",
+  "DateString": "",
+  "Notes": "Don't forget the organic section",
+  "ProductList": [
+    {
+      "Item": {
+        "Name": "Milk",
+        "ImagePath": null,
+        "Category": {
+          "Name": "Dairy",
+          "ColorHex": "#4FC3F7",
+          "ImagePath": null
+        }
+      },
+      "Count": 2,
+      "Checked": false
+    }
+  ]
+}
+----
 
 === Connection Lifecycle
 
-.Server → Client Messages
 [cols="1,3", options="header"]
 |===
 | Event | Payload
@@ -1182,243 +1856,43 @@ For database-level details on how entities involved in these messages are persis
 | `ServerMessage` | `"Disconnected {UserId}"` on disconnect
 |===
 
-=== Shopping List Messages
+=== Shopping List Events
 
-All shopping list messages are sent to users who have at least the specified permission level on the list. The originating user is **excluded** from receiving the message.
+Unless noted, events go to users with at least `Read` permission on the list, excluding the user who
+performed the action.
 
-==== `ListAdded`
+[cols="2,3,4", options="header"]
+|===
+| Event | Arguments | When / recipients
 
-Sent when a list is shared with users.
+| `ListAdded` | `(string userJson, string listJson)` | A list is shared with a user. On create, the owner is excluded and no one else has access, so no event is delivered. On a permission grant, the newly added member receives it.
+| `ListUpdated` | `(string userJson, string listJson)` | Whole-list update, or item removal.
+| `ListPropertyChanged` | `(string userJson, string listSyncId, string propertyName, string propertyValue)` | A persisted `Date` or `Notes` change. No-op properties emit nothing.
+| `ListRemoved` | `(string userJson, string listSyncId)` | List deleted for everyone, or the target's permission removed.
+| `ListPermissionChanged` | `(string userJson, string listSyncId, ShoppingListPermissionType permission)` | A new permission was granted. `userJson` is the member whose permission changed; `permission` is a number in the SignalR JSON payload. Existing-permission updates emit no event.
+| `ListPermissionRemoved` | `(string userJson, string listSyncId)` | A member's permission was removed.
+| `ItemNameChanged` | `(string userJson, string listSyncId, string newItemName, string oldItemName)` | An item was renamed.
+| `ItemAddedOrUpdated` | `(string userJson, string listSyncId, string itemJson)` | An item's metadata changed without a rename.
+| `ProductAddedOrUpdated` | `(string userJson, string listSyncId, string productJson)` | A product was added or its count/checked state changed.
+|===
 
-.Parameters
-[source]
-----
-(string userJson, string listJson)
-----
+`itemJson` uses the PascalCase `GenericItem` shape (`Name`, `ImagePath`, `Category`). `productJson`
+uses the PascalCase `GenericProduct` shape (`Item`, `Count`, `Checked`).
 
-.Example Payload
-[source,json]
-----
-// userJson
-{
-  "id": "a1b2c3d4-...",
-  "email": "alice@example.com",
-  "firstName": "Alice",
-  "lastName": "Smith",
-  "username": "alice_s"
-}
+=== User Events
 
-// listJson
-{
-  "syncId": "f47ac10b-...",
-  "name": "Weekly Groceries",
-  "productList": [...]
-}
-----
+[cols="2,3,4", options="header"]
+|===
+| Event | Arguments | When / recipients
 
-==== `ListUpdated`
-
-Sent when a list's content is modified.
-
-.Parameters
-[source]
-----
-(string userJson, string listJson)
-----
-
-Same format as <<ListAdded>>.
-
-==== `ListPropertyChanged`
-
-Sent when a single list property is updated.
-
-.Parameters
-[source]
-----
-(string userJson, string listSyncId, string propertyName, string propertyValue)
-----
-
-.Example
-[source]
-----
-userJson: {"id": "a1b2...", "firstName": "Alice", ...}
-listSyncId: "f47ac10b-..."
-propertyName: "name"
-propertyValue: "Updated List Name"
-----
-
-==== `ListRemoved`
-
-Sent when a list is deleted or a user's access is revoked.
-
-.Parameters
-[source]
-----
-(string userJson, string listSyncId)
-----
-
-==== `ListPermissionChanged`
-
-Sent when a user's permission on a list changes.
-
-.Parameters
-[source]
-----
-(string userJson, string listSyncId, ShoppingListPermissionType permission)
-----
-
-`userJson` contains the user whose permission changed. All users with `Read` access receive this message.
-
-==== `ListPermissionRemoved`
-
-Sent when a user's permission on a list is removed entirely.
-
-.Parameters
-[source]
-----
-(string userJson, string listSyncId)
-----
-
-==== `ItemNameChanged`
-
-Sent when an item is renamed within a list.
-
-.Parameters
-[source]
-----
-(string userJson, string listSyncId, string newItemName, string oldItemName)
-----
-
-==== `ItemAddedOrUpdated`
-
-Sent when an item definition is added or modified.
-
-.Parameters
-[source]
-----
-(string userJson, string listSyncId, string itemJson)
-----
-
-.itemJson Example
-[source,json]
-----
-{
-  "name": "Organic Milk",
-  "imagePath": null,
-  "category": {
-    "name": "Dairy",
-    "colorHex": "#4FC3F7",
-    "imagePath": null
-  }
-}
-----
-
-==== `ProductAddedOrUpdated`
-
-Sent when a product (item with count/checked) is added or updated.
-
-.Parameters
-[source]
-----
-(string userJson, string listSyncId, string productJson)
-----
-
-.productJson Example
-[source,json]
-----
-{
-  "item": {
-    "name": "Apples",
-    "imagePath": null,
-    "category": {
-      "name": "Fruits",
-      "colorHex": "#81C784",
-      "imagePath": null
-    }
-  },
-  "count": 5,
-  "checked": false
-}
-----
-
-=== User Messages
-
-==== `UserEMailVerified`
-
-Sent to the user when their email is successfully verified.
-
-.Parameters
-No payload -- the event name itself is the notification.
-
-==== `ContactAdded`
-
-Sent to a user when someone adds them as a contact.
-
-.Parameters
-[source]
-----
-(string contactJson)
-----
-
-.contactJson Example
-[source,json]
-----
-{
-  "id": "b2c3d4e5-...",
-  "email": "friend@example.com",
-  "firstName": "Bob",
-  "lastName": "Jones",
-  "username": "bob_j",
-  "colorArgb": -65536
-}
-----
+| `UserEMailVerified` | none | The user's email was successfully verified.
+| `ContactAdded` | `(string contactJson)` | A contact was added. The current implementation sends this to the caller (the user who added the contact), with the added user's JSON, not to the target user.
+|===
 
 '''
 
-== Storage
+== Persistence Note
 
-Shopping lists are stored relationally, not as documents. See
-link:database-integration.adoc#storage-model[Storage Model] for the tables.
-
-=== ShoppingLists
-
-[cols="2,1,3", options="header"]
-|===
-| Column | Type | Contents
-
-| `SyncId` | text (PK) | Server-assigned GUID
-| `Name`, `Category`, `DateString`, `Notes` | text | List content
-| `LastChangeServerTime` | timestamptz | Bumped on every mutation (not on the wire)
-| `Version` | integer | Optimistic concurrency token (not on the wire)
-| `OwnerId`, `ShareIdId` | text (FK) | Owner and share token
-|===
-
-=== ShoppingListProducts
-
-One row per item, ordered by `Position`:
-
-[cols="2,1,3", options="header"]
-|===
-| Column | Type | Contents
-
-| `Id` | integer (PK) | Surrogate key
-| `ShoppingListId` | text (FK) | Owning list, cascade delete
-| `ItemName` | text | Item identity within the list (unique per list)
-| `ItemImagePath` | text | nullable
-| `CategoryName`, `CategoryColorHex`, `CategoryImagePath` | text | Item category
-| `Count` | integer | Quantity
-| `Checked` | boolean | In cart
-| `Position` | integer | Array order of `productList`
-|===
-
-`GET /shopping/list/{syncId}` and `GET /shopping/lists` project these rows into the
-`productList` array shown above, in `Position` order. `ProductList` itself is
-`[NotMapped]` — it is a wire projection, never stored.
-
-=== Profile Pictures
-
-Profile-picture bytes are stored in PostgreSQL in `ProfilePictureData.Data` (`bytea`), with the
-upload content type in `ProfilePictureData.ContentType`. `GET /Users/profile_picture/{userId}`
-performs the association check and returns the raw image bytes directly with `Cache-Control:
-no-store`; it does not issue a redirect. `ImageInfo` (crop offsets, scale,
-rotation, and change timestamps) remains database metadata.
+Shopping lists and items are stored relationally; the `productList` array is a wire projection, not
+a stored JSON document. Profile-picture bytes are stored in PostgreSQL. For table layouts,
+migrations, and provider details, see link:database-integration.adoc[Database Integration].
