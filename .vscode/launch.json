@@ -9,7 +9,7 @@
             "type": "coreclr",
             "request": "launch",
             "preLaunchTask": "debug: build",
-            "program": "${workspaceFolder}/bin/Debug/net10.0/ShoppingListServer.dll",
+            "program": "${workspaceFolder}/bin/Debug/net11.0/ShoppingListServer.dll",
             "args": [],
             "cwd": "${workspaceFolder}",
             "stopAtEntry": false,

@@ -7,7 +7,7 @@
 #   Out of memory.
 #   qemu: uncaught target signal 6 (Aborted) - core dumped
 # Building natively avoids the emulator entirely and is much faster.
-FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0 AS build-env
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:11.0 AS build-env
 ARG TARGETARCH
 WORKDIR /app
 
@@ -23,7 +23,7 @@ RUN dotnet restore WebApi.csproj ${TARGETARCH:+-a "$TARGETARCH"}
 COPY . ./
 RUN dotnet publish WebApi.csproj -c Release -o out ${TARGETARCH:+-a "$TARGETARCH"}
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0
+FROM mcr.microsoft.com/dotnet/aspnet:11.0
 WORKDIR /app
 COPY --from=build-env /app/out .
 

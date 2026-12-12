@@ -81,12 +81,12 @@ The database file is `shoppinglist.db` in the application working directory.
 |===
 | Package | Version | Purpose
 
-| `Npgsql.EntityFrameworkCore.PostgreSQL` | 7.0.11 | PostgreSQL database provider
-| `Microsoft.EntityFrameworkCore.Sqlite` | 7.0.11 | SQLite database provider
-| `Microsoft.EntityFrameworkCore.Proxies` | 7.0.11 | Lazy loading proxy support
-| `Microsoft.EntityFrameworkCore.Design` | 7.0.11 | Migrations and scaffolding tools
-| `Microsoft.AspNetCore.SignalR.StackExchangeRedis` | 10.0.15 | Redis SignalR backplane
-| `Newtonsoft.Json` | 13.0.1 | JSON serialization for API payloads
+| `Npgsql.EntityFrameworkCore.PostgreSQL` | 11.0.0 | PostgreSQL database provider
+| `Microsoft.EntityFrameworkCore.Sqlite` | 11.0.1 | SQLite database provider
+| `Microsoft.EntityFrameworkCore.Proxies` | 11.0.1 | Lazy loading proxy support
+| `Microsoft.EntityFrameworkCore.Design` | 11.0.1 | Migrations and scaffolding tools
+| `Microsoft.AspNetCore.SignalR.StackExchangeRedis` | 11.0.1 | Redis SignalR backplane
+| `Newtonsoft.Json` | 13.0.4 | JSON serialization for API payloads
 |===
 
 '''

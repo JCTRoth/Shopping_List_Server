@@ -86,7 +86,7 @@ Launch Screen | Edit Screen | Zoom Screen
 
 === Prerequisites
 
-* .NET 10.0 SDK
+* .NET 11.0 SDK
 * PostgreSQL or SQLite database
 * Redis for SignalR (optional for a single local instance, required for multiple API replicas)
 * Docker (for containerized deployment)
