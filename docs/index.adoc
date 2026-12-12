@@ -17,6 +17,12 @@ The Shopping List Server documentation is organized across the following files:
 | link:api-json-exchange.adoc[API JSON Exchange Reference]
 | Comprehensive reference for every JSON request/response exchanged by the REST API and SignalR real-time messages. Includes examples for all endpoints.
 
+| link:communication-overview.adoc[Communication Overview]
+| Structured (Mermaid) diagrams and tables showing which communication travels over REST, SignalR, FCM push, e-mail, or provider checks — including which REST call triggers which SignalR event and who receives it.
+
+| link:software-structure.adoc[Software Structure]
+| How the software is structured: layered architecture diagrams (Mermaid), repository/module map, entry point and DI lifetimes, request lifecycle, configuration, data and deployment structure, tests, and key design decisions.
+
 | link:database-integration.adoc[Database Integration]
 | PostgreSQL and SQLite providers, entity models, PostgreSQL profile-picture storage, and migration history.
 
@@ -35,6 +41,8 @@ The Shopping List Server documentation is organized across the following files:
 * **Error codes** → link:api-json-exchange.adoc#_error_response[Error Response]
 * **Permission system** → link:api-json-exchange.adoc#permission-types[Permission Types]
 * **SignalR real-time events** → link:api-json-exchange.adoc#_signalr_real_time_messages[SignalR Messages]
+* **REST vs. SignalR diagram** → link:communication-overview.adoc[Communication Overview]
+* **Software architecture & module structure** → link:software-structure.adoc[Software Structure]
 * **Database entities** → link:database-integration.adoc#entity-models[Entity Models]
 * **Storage model (PostgreSQL relational data and profile pictures)** → link:database-integration.adoc#storage-model[Storage Model]
 * **Schema migration timeline** → link:database-integration.adoc#_migration_history[Migration History]

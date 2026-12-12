@@ -1,0 +1,326 @@
+= Communication Overview: REST, SignalR, Push, and Email
+:toc: left
+:toclevels: 4
+:sectnums:
+:icons: font
+:source-highlighter: highlight.js
+
+== Purpose
+
+This page is the map of *which channel carries which communication* in the Shopping List Server:
+
+* **REST** (HTTPS request/response) carries every client-initiated read and write.
+* **SignalR** carries server-initiated live notifications to clients that are already connected.
+* **Firebase Cloud Messaging (FCM)**, **email (SMTP)**, and calls to the social-login providers
+  carry the remaining, non-interactive traffic.
+
+It does not repeat payload definitions. For the exact JSON of every REST body and SignalR message,
+see the link:api-json-exchange.adoc[API JSON Exchange Reference]. For the code layout behind this
+page, see link:software-structure.adoc[Software Structure].
+
+The diagrams on this page are Mermaid diagrams rendered to SVG images (stored in `docs/images/` next
+to this file, so they display in every AsciiDoc and GitHub preview). Each Mermaid source is kept in
+an AsciiDoc comment block directly below its image; regenerate an image with
+`npx -y @mermaid-js/mermaid-cli@11 -i <source-file> -o docs/images/<name>.svg`.
+
+[NOTE]
+====
+Rule of thumb: if a client needs an answer — data, a token, a success/error code — it goes over
+REST. If the server must tell *other* (or the same) connected clients that something already
+changed, it goes over SignalR, after the REST write has succeeded. SignalR is never used to issue
+a command and the hub defines no client-invokable methods.
+====
+
+'''
+
+== Channel diagram
+
+=== System context
+
+image::images/comm-system-context.svg[System context diagram showing clients, REST controllers, services, the SignalR hub, PostgreSQL, Redis, FCM, SMTP and the social providers]
+
+////
+Mermaid source for the image above. Regenerate the SVG with:
+  npx -y @mermaid-js/mermaid-cli@11 -i <source-file> -o docs/images/comm-system-context.svg
+[source,mermaid]
+----
+flowchart LR
+  A["Client A (mobile/web)"] -->|"1 REST request/response (JWT Bearer)"| C["Controllers"]
+  C --> SVC["Services"]
+  SVC --> DB[("PostgreSQL - users, lists, pictures")]
+  SVC --> HUBS["Hub services"]
+  HUBS --> HUB["SignalR hub - /shoppingserver/update"]
+  HUB -.->|"2 SignalR push (server-initiated only)"| B["Other clients (connected)"]
+  BR["Browser (email/app link)"] -->|"3 HTTPS GET (HTML answer)"| C
+  SVC --> FCM["FCM push (list added only)"]
+  FCM -->|"device wake-up"| B
+  SVC --> MAIL["SMTP email"]
+  SVC --> PROV["Apple/Google/Facebook token check"]
+  HUBS -.->|"backplane if Redis configured"| REDIS[("Redis")]
+----
+////
+
+=== Who initiates what
+
+[cols="2,1,2,3", options="header"]
+|===
+| Interaction | Initiator | Channel | Examples
+
+| Read data | Client | REST `GET` | `GET /shopping/lists`, `GET /users/contacts`
+| Change data | Client | REST `POST`/`PUT`/`PATCH`/`DELETE` | create list, check off a product, grant permission
+| Authenticate / register | Client | REST | `POST /users/authenticate`, `POST /users/register*`
+| Upload / download a picture | Client | REST (multipart / raw bytes) | `POST /users/profile_picture`, `GET /users/profile_picture/{userId}`
+| Notify connected clients of a change | Server | SignalR push | `ProductAddedOrUpdated`, `ListUpdated`
+| Greet a newly connected client | Server | SignalR push | `ServerMessage: Connected to {userId}`
+| Notify a disconnected device that a list was shared | Server | FCM push (via Google) | `ListAdded` push, see section 5
+| Send a verification or reset link | Server | SMTP e-mail | registration mail, `POST /rp/requestcode`
+| Follow an e-mail / app link | Browser or app | REST `GET`/`POST` returning HTML | `GET /verify/em/{code}`, `GET /users/csid/{id}`
+| Verify a social-login token | Server | HTTPS call to the provider | during `register_apple/google/facebook`
+|===
+
+'''
+
+== REST: the command and query channel
+
+REST is the only channel a client uses to *do* anything. Every state change — creating a list,
+checking off a product, granting a permission, adding a contact, changing a password — is a REST
+call, and every REST call gets an HTTP response (data or an error; see the
+link:api-json-exchange.adoc#_error_response[error shapes] in the API reference).
+
+[cols="2,1,3", options="header"]
+|===
+| Controller (route prefix) | Access | What travels over REST there
+
+| `UsersController` (`/users`) | class-level `[Authorize]`; individual actions may allow anonymous or restrict roles | authenticate/register (also social), profile and password updates, contacts, contact share ids, FCM token registration, profile-picture upload/download/metadata
+| `ShoppingController` (`/shopping`) | class-level `[Authorize]`, most actions additionally `Role.User` | list CRUD, items/products, list properties, permissions, list share ids, `test_firebase_push_message` (admin only)
+| `ResetPasswordController` (`/rp`) | class-level `[Authorize]` + `EnableRateLimiting("auth")`, but all three actions are `[AllowAnonymous]` | `requestcode`, `codevalid`, `resetpassword`
+| `VerifyController` (`/verify`) | `[Authorize]` at class level; `GET em/{urlCode}` is the browser link | `resendVerificationEMail` returns an empty `200`; the `GET` returns HTML
+| `UpdateHub_Controller` (hub at `/shoppingserver/update`) | `[Authorize]` | *not* REST: only the SignalR negotiate/handshake happens over HTTP; see section 4
+| Swagger UI / OpenAPI (`/swagger`) | anonymous | documentation pages and `/swagger/v1/swagger.json` (generated from the controllers)
+| Static files (`wwwroot`, `Files/apple-app-site-association`) | anonymous | served directly; needed for app-link verification files
+|===
+
+Authentication on REST is a JWT bearer token (`Authorization: Bearer ...`) issued by
+`POST /users/authenticate`. Registration endpoints do not return a token, so a client must
+authenticate before it can open a SignalR connection or call any authorized endpoint. The hub
+accepts the same token either as a bearer header or, for the hub path only, as an
+`?access_token=` query parameter (browsers cannot set headers on a WebSocket handshake).
+
+'''
+
+== SignalR: the live-notification channel
+
+=== Shape of the channel
+
+* Endpoint: `/shoppingserver/update`, mapped in `Startup.Configure` to `UpdateHub_Controller`.
+* The hub class (`Controllers/ShoppingHub_Controller.cs`) implements only the connection
+  lifecycle. It exposes *no* methods a client can invoke: clients never send commands over
+  SignalR, and the server never expects a reply.
+* Server code publishes events through `IHubContext<UpdateHub_Controller>` in two services:
+  `ShoppingHubService` (list events) and `UserHubService` (user events). Both are transient
+  (`IShoppingHub`, `IUserHub`), while the domain services that call them are scoped.
+* Events are sent *after* the triggering REST mutation has been saved to the database
+  (`SaveChanges` inside the service method, notification afterwards). A failed or rejected
+  mutation therefore emits no event.
+* There is no queue, outbox, or replay: a `SendAsync` to a disconnected client is simply gone.
+  A client that reconnects must re-sync over REST (for example `GET /shopping/lists_lastchange`
+  and `GET /users/profile_picture_lastchange` exist exactly for this catch-up).
+
+=== Who receives an event
+
+Unless a row in section 4 says otherwise, list events go to:
+
+* every user with at least `Read` permission on the list, **excluding the user who performed
+  the action** (no self-echo),
+* except users who marked the list owner as `Ignored` contact.
+
+That filter is `ShoppingService.GetUsersWithPermissionsFiltered(actorId, listId, Read)`, so the
+actor never receives their own change notification, and a blocked owner’s list changes are not
+pushed either.
+
+=== Sequence: editing a shared list
+
+image::images/comm-edit-shared-list.svg[Sequence diagram: editing a product in a shared list over REST, then a SignalR ProductAddedOrUpdated push to other connected clients]
+
+////
+Mermaid source for the image above. Regenerate the SVG with:
+  npx -y @mermaid-js/mermaid-cli@11 -i <source-file> -o docs/images/comm-edit-shared-list.svg
+[source,mermaid]
+----
+sequenceDiagram
+  autonumber
+  participant A as Client A
+  participant API as REST API
+  participant SVC as ShoppingService
+  participant DB as PostgreSQL
+  participant B as Client B (connected)
+  A->>API: PATCH /shopping/product
+  API->>SVC: Add_Or_Update_Product_In_List
+  SVC->>DB: check Write permission
+  DB-->>SVC: ok
+  SVC->>DB: update/insert item row, bump LastChange and Version
+  DB-->>SVC: committed
+  SVC-->>B: SignalR ProductAddedOrUpdated - Read+ minus A, minus Ignored-owner users
+  API-->>A: 200 OK (empty body)
+----
+////
+
+=== Sequence: sharing a list with a new member
+
+image::images/comm-share-list.svg[Sequence diagram: sharing a list with a new member over REST, then SignalR ListPermissionChanged/ListAdded and an FCM push to the new member]
+
+////
+Mermaid source for the image above. Regenerate the SVG with:
+  npx -y @mermaid-js/mermaid-cli@11 -i <source-file> -o docs/images/comm-share-list.svg
+[source,mermaid]
+----
+sequenceDiagram
+  autonumber
+  participant A as Client A
+  participant API as REST API
+  participant SVC as ShoppingService
+  participant DB as PostgreSQL
+  participant B as Client B
+  participant FCM as FCM push
+  A->>API: PUT /shopping/listpermission for B with Write
+  API->>SVC: AddOrUpdateListPermission
+  SVC->>DB: check AddPermission and grant limits
+  SVC->>DB: insert permission row
+  DB-->>SVC: committed
+  SVC-->>B: SignalR ListPermissionChanged (Readers minus A)
+  SVC-->>B: SignalR ListAdded (B only)
+  SVC->>FCM: SendListAdded push to B devices
+  API-->>A: 200 OK
+----
+////
+
+Note the ordering guarantee the code provides: the database write in step (1) happens before any
+notification in steps (2)–(4), and B’s SignalR/FCM notifications are sent before A’s `200 OK`.
+Clients should still treat every notification as a *hint* and re-read over REST when in doubt,
+because a notification can be lost (disconnected socket) while the write persists.
+
+'''
+
+== Event matrix: which REST call triggers which SignalR event
+
+Payload shapes (sizes, field names, PascalCase JSON-in-string encoding) are defined in the
+link:api-json-exchange.adoc#_signalr_real_time_messages[SignalR section] of the API reference.
+This table only records trigger, service, and audience.
+
+[cols="1,2,2,3", options="header"]
+|===
+| SignalR event | Triggered by (REST endpoint / flow) | Publishing service | Recipients and payload
+
+| `ServerMessage` | client connects to / disconnects from the hub | hub itself (`UpdateHub_Controller`) | the connecting caller only; argument `Connected to {userId}` / `Disconnected {userId}`
+
+| `ListAdded` | `POST /shopping/list` (create) *or* `PUT /shopping/listpermission` granting a *new* permission to another user | `ShoppingHubService.SendListAdded` (two overloads) | on create: `Read`+ members minus creator — normally nobody, because only the owner exists yet; on a new grant: the newly added member only. Arguments `(userJson, listJson)`
+
+| `ListUpdated` | `PATCH /shopping/list` (whole-list replace) *or* `DELETE /shopping/item` | `ShoppingHubService.SendListUpdated` | `Read`+ members minus actor. Arguments `(userJson, listJson)`
+
+| `ListPropertyChanged` | `PATCH /shopping/listproperty` with property `Date` or `Notes` (other property names are deliberate no-ops and emit nothing) | `ShoppingHubService.SendListPropertyChanged` | `Read`+ members minus actor. Arguments `(userJson, listSyncId, propertyName, propertyValue)`
+
+| `ListRemoved` | `DELETE /shopping/list/{id}?deleteForEveryone=true`, leaving a list (`DELETE /shopping/list/{id}`), or `DELETE /shopping/listpermission/{listId}/{userId}` | `ShoppingHubService.SendListRemoved` (two overloads) | delete-for-everyone: `Read`+ members minus actor; leave/removal: the affected user only. Arguments `(userJson, listSyncId)`
+
+| `ListPermissionChanged` | `PUT /shopping/listpermission` creating a *new* permission, or the internal promotion of a remaining member to `All` when the last admin is removed | `ShoppingHubService.SendListPermissionChanged` | `Read`+ members minus actor. `userJson` describes the *target* member; programming note: updating an existing permission emits no event
+
+| `ListPermissionRemoved` | `DELETE /shopping/listpermission/{listId}/{userId}` or leaving a list | `ShoppingHubService.SendListPermissionRemoved` | `Read`+ members minus actor. Arguments `(userJson, listSyncId)`
+
+| `ItemNameChanged` | `PATCH /shopping/item` when the item name actually changes | `ShoppingHubService.SendItemNameChanged` | `Read`+ members minus actor. Arguments `(userJson, listSyncId, newItemName, oldItemName)`
+
+| `ItemAddedOrUpdated` | `PATCH /shopping/item` when the name stays the same (image/category change) | `ShoppingHubService.SendItemAddedOrUpdated` | `Read`+ members minus actor. Arguments `(userJson, listSyncId, itemJson)`
+
+| `ProductAddedOrUpdated` | `PATCH /shopping/product` (add a product or change count/checked) | `ShoppingHubService.SendProductAddedOrUpdated` | `Read`+ members minus actor. Arguments `(userJson, listSyncId, productJson)`
+
+| `UserEMailVerified` | `GET /verify/em/{urlCode}` succeeding for a not-yet-verified user | `UserHubService.SendUserVerified` (called from `EMailVerificationService`) | the verified user only; no arguments
+
+| `ContactAdded` | `POST /users/contact` creating a *new* contact (and the reciprocal adds inside the contact share-id flow). Updating a contact type with `PATCH /users/contact` emits nothing | `UserHubService.SendContactAdded` | **the user who added the contact** (the caller), with the added user’s JSON — *not* the added user. See the quirks in section 7
+|===
+
+'''
+
+== Background channels: push, e-mail, and provider checks
+
+REST and SignalR are the client-facing channels. Three more outbound channels exist, all triggered
+by REST calls and none of them usable by a client directly:
+
+[cols="1,2,3", options="header"]
+|===
+| Channel | Trigger | What it carries / constraints
+
+| FCM push (`PushNotificationService` via Firebase Admin) | only the `ListAdded` paths in section 4: list creation and new-permission grants | a small "list added" wake-up for devices registered with `POST /users/register_fcm_token`. Enabled only when `UseFirebase` is true and Firebase credentials are configured; product/list-content edits never push — they rely on the device being connected or on REST re-sync after open. `POST /shopping/test_firebase_push_message` (admin, role check in the controller) sends a manual test message outside this flow
+
+| SMTP e-mail (`MailTools`, `EMailVerificationService`, `ResetPasswordService`) | registration, verification resend, password-reset request | verification and reset links/codes to the mailbox. The link click returns over REST `GET /verify/em/{code}` (browser, HTML answer), which is also the moment `UserEMailVerified` may fire over SignalR. Mail sending never blocks the REST semantics beyond its own success/failure return
+
+| Social-provider token checks (`AuthenticationService` + `RestService`) | `POST /users/register_apple`, `register_google`, `register_facebook` | server-to-provider HTTPS calls that validate the presented identity/access token before an account is created. The client still talks to this server over REST only
+|===
+
+'''
+
+== Scaling SignalR across replicas
+
+image::images/comm-signalr-scaling.svg[Diagram: a hub event published by API replica 1 reaches a client connected to replica 2 via the Redis backplane]
+
+////
+Mermaid source for the image above. Regenerate the SVG with:
+  npx -y @mermaid-js/mermaid-cli@11 -i <source-file> -o docs/images/comm-signalr-scaling.svg
+[source,mermaid]
+----
+flowchart LR
+  A["Client A (replica 1)"] --> R1["API replica 1"]
+  R1 -->|"publishes hub event"| REDIS[("Redis backplane")]
+  REDIS -->|"backplane message"| R2["API replica 2"]
+  R2 --> C["Client C (replica 2)"]
+  R1 -.->|"own clients"| A
+----
+////
+
+* `Startup.ConfigureServices` registers the Redis backplane only when
+  `ConnectionStrings:Redis` is non-empty (`AddStackExchangeRedis`). With a single replica and no
+  Redis configured, hub delivery still works locally.
+* With several replicas (the Kubernetes deployment runs up to five, see
+  link:deployment.adoc[Kubernetes]), Redis is *required* for a client connected to replica 2 to
+  receive an event published by replica 1. Without it, each replica only reaches its own clients.
+* Redis carries only ephemeral hub messages; it is never a data store. PostgreSQL remains the
+  single source of truth, which is why REST re-sync after a missed SignalR event is sufficient.
+
+'''
+
+== Known quirks worth knowing
+
+[cols="1,3", options="header"]
+|===
+| Quirk | Detail
+
+| `ContactAdded` goes to the adder, not to the added user | `UserHubService.SendContactAdded` addresses `Clients.User(currentUserId)`. The added contact is not notified over SignalR (only the reciprocal share-id flow incidentally notifies both sides, because both sides perform an add). Clients must therefore not wait for a SignalR "someone added you" event
+
+| Leaving a list notifies twice | `DELETE /shopping/list/{id}` (leave) runs through `ShoppingService.DeleteList`, which calls `RemoveListPermission(...)` — that already sends `ListRemoved`/`ListPermissionRemoved` — and then sends the same two events again itself. The direct `DELETE /shopping/listpermission/...` endpoint sends them once. Clients must tolerate duplicate `ListRemoved`/`ListPermissionRemoved` messages for the same list
+
+| `ListAdded` on list creation has no audience | creating a list notifies `Read`+ members minus the creator, but at creation time only the creator (with `All`) exists, so the event reaches nobody. FCM is likewise addressed to that empty set. The meaningful `ListAdded` is the one on a new-user permission grant
+
+| Misclicked no-op property changes look successful but are silent | `PATCH /shopping/listproperty` with a property other than `Date`/`Notes` returns success without writing, bumping the change timestamp, or emitting `ListPropertyChanged`. This is intentional (the web client sends a local-only `IsEditModeEnabled` property the same way)
+|===
+
+'''
+
+== Decision summary
+
+[cols="1,3", options="header"]
+|===
+| Decision | Why (as implemented)
+
+| All commands/queries over REST; SignalR is notification-only | REST gives each operation an explicit result and error code, fits permission checks and the existing mobile/web clients, and keeps the hub free of command semantics. The hub therefore exposes no client-invokable methods at all
+
+| Notify only after the database write succeeded | Recipients never see a phantom change that a later failure rolls back, and a failed permission check emits nothing
+
+| Exclude the actor and `Ignored`-owner audiences from pushes | The actor already has the REST response; pushing to blocked owners would leak list activity across a block the user explicitly set
+
+| Redis backplane required beyond one replica | Keeps hub addressing (`Clients.Users(ids)`) valid cluster-wide without sticky sessions; a single local instance needs no Redis
+
+| FCM only for "list added" | Product edits are frequent and only useful to an open app; a push is reserved for the one event where a brand-new list appearing on an offline device matters
+
+| No event replay; REST re-sync on reconnect | The server stores no per-client event log. `lists_lastchange` / `profile_picture_lastchange` let a reconnecting client cheaply detect what it missed
+|===
+
+For the surrounding code structure (layers, services, configuration), see
+link:software-structure.adoc[Software Structure]. For deployment topology (Compose/Kubernetes,
+replica counts, Redis wiring), see link:deployment.adoc[Deployment Guide].

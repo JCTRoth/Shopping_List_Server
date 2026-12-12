@@ -1,0 +1,440 @@
+= Software Structure
+:toc: left
+:toclevels: 4
+:sectnums:
+:icons: font
+:source-highlighter: highlight.js
+
+== Purpose
+
+This page documents how the software is structured: the layers, the modules in each folder, how a
+request flows through the system, how services depend on each other, and how the pieces are
+configured and deployed.
+
+It is a map, not a second copy of the details it points to:
+
+* JSON payloads, endpoints, and SignalR messages → link:api-json-exchange.adoc[API JSON Exchange Reference]
+* Which traffic uses REST vs. SignalR vs. push/e-mail → link:communication-overview.adoc[Communication Overview]
+* Database schema, providers, and migrations → link:database-integration.adoc[Database Integration]
+* Docker/Kubernetes operations → link:deployment.adoc[Deployment Guide]
+
+[NOTE]
+====
+The server is a single deployable ASP.NET Core application (`WebApi.csproj`, assembly
+`ShoppingListServer`, target `net11.0`). There are no separate per-layer projects: the "layers"
+below are folders/namespaces inside one assembly, plus one test project under `tests/`.
+====
+
+The diagrams on this page are Mermaid diagrams rendered to SVG images (stored in `docs/images/` next
+to this file, so they display in every AsciiDoc and GitHub preview). Each Mermaid source is kept in
+an AsciiDoc comment block directly below its image; regenerate an image with
+`npx -y @mermaid-js/mermaid-cli@11 -i <source-file> -o docs/images/<name>.svg`.
+
+'''
+
+== Architecture at a glance
+
+image::images/struct-layers.svg[Layered architecture diagram: controllers, application services, domain and persistence, and external systems]
+
+////
+Mermaid source for the image above. Regenerate the SVG with:
+  npx -y @mermaid-js/mermaid-cli@11 -i <source-file> -o docs/images/struct-layers.svg
+[source,mermaid]
+----
+flowchart TD
+  subgraph P["Presentation - Controllers"]
+    CTRL["Users, Shopping, ResetPassword, Verify controllers"]
+    HUB["SignalR hub (UpdateHub_Controller)"]
+  end
+  subgraph S["Application services"]
+    DOM["UserService and ShoppingService"]
+    FLOW["EMailVerificationService and ResetPasswordService"]
+    SOC["AuthenticationService and RestService"]
+    ADAPT["ShoppingHubService, UserHubService, PushNotificationService"]
+  end
+  subgraph D["Domain and persistence"]
+    ENT["Entities, DTOs, ShoppingListContentMapper"]
+    APPDB[("AppDb (EF Core)")]
+  end
+  EXT["External systems: PostgreSQL/SQLite, Redis, FCM, SMTP, social providers"]
+  CTRL --> DOM
+  CTRL --> FLOW
+  CTRL --> SOC
+  DOM --> APPDB
+  FLOW --> APPDB
+  ENT --> APPDB
+  DOM --> ADAPT
+  FLOW --> ADAPT
+  ADAPT --> HUB
+  SOC --> EXT
+  ADAPT --> EXT
+  FLOW --> EXT
+  APPDB --> EXT
+----
+////
+
+Reading the diagram:
+
+* **Arrows point at dependencies.** Controllers depend on service interfaces; services depend on
+  `AppDb`, on each other (through interfaces), and on the hub/push services for notifications.
+* **The hub is an output port, not an input.** No controller logic runs inside the hub; hub
+  services only publish events through `IHubContext<UpdateHub_Controller>`. Explanations of
+  which REST trigger causes which event are in link:communication-overview.adoc[Communication Overview].
+* **PostgreSQL/SQLite is the only store.** Redis carries ephemeral SignalR backplane messages
+  and is never a data store; the API container needs no volume (see deployment below).
+* **The two cycles are broken with `Lazy<>`.** `ShoppingService` depends on `IShoppingHub`, whose
+  implementation needs the recipient list from `IShoppingService`; `UserHubService` likewise
+  resolves `IUserService` lazily. Both hub services therefore take `IServiceProvider` and resolve
+  the scoped service on first use instead of in the constructor.
+
+'''
+
+== Repository map
+
+[cols="1,3,2", options="header"]
+|===
+| Folder / file | Responsibility | Key files
+
+| `Program.cs` | Process entry point: host builder, configuration-source tweaks, content root, default URL `http://0.0.0.0:5677` | `Main`, `CreateHostBuilder`
+
+| `Startup.cs` | Composition root and HTTP pipeline: DI registrations, JWT auth, rate limiter, Swagger, exception mapping, CORS, endpoints, startup migrations | `ConfigureServices`, `Configure` (see sections 3–4)
+
+| `Controllers/` | HTTP edge only: route, authorize, deserialize the loosely-typed body, call one service, shape the result status/body. No business rules live here except input-shape guards | `UsersController.cs`, `ShoppingController.cs`, `ResetPasswordController.cs`, `VerifyController.cs`, `ShoppingHub_Controller.cs` (the SignalR hub)
+
+| `Services/` + `Services/Interfaces/` | All business logic: users/contacts/pictures, lists/items/permissions, verification/reset flows, social-token checks, plus the notification adapters (hub, FCM, outbound REST) | `UserService.cs`, `ShoppingService.cs`, `AuthenticationService.cs`, `EMailVerificationService.cs`, `ResetPasswordService.cs`, `ShoppingHubService.cs`, `UserHubService.cs`, `PushNotificationService.cs`, `RestService.cs` and the matching `I*.cs` interfaces
+
+| `Models/` | Entities, wire DTOs, and command shapes. Subfolders separate the concerns: `ShoppingData/` (list aggregates), `Responses/` (REST output DTOs), `Commands/` (update commands and extra DTOs), `Requests/` (upload requests) | `User.cs`, `ShoppingData/ShoppingList.cs`, `ShoppingData/ShoppingListProduct.cs`, `StatusMessages.cs`, `AppSettings.cs`
+
+| `Database/` | EF Core context and query helpers | `AppDb.cs` (DbSets, keys/indexes, concurrency token, UTC converters), `AppDbExtensions.cs` (`FindUser_ID/EMail/ExternalId`)
+
+| `Logic/` | Pure/stateless helpers used by services and controllers | `ShoppingListContentMapper.cs` (wire ↔ rows), `ExtensionMethods.cs` (`WithoutPassword`, `ToUserResponse`), `HtmlPageFactory.cs`, `MailTools.cs`, `PasswordPolicy.cs`, `RandomKeyFactory.cs`
+
+| `Helpers/` | Request-body adaptation for the existing clients | `RequestJson.cs` — `[FromBody] object` + Newtonsoft deserialization; missing/null body becomes `400 InvalidRequest` instead of a 500
+
+| `Exceptions/` | Typed domain exceptions that the global handler maps to status codes and `StatusMessages` strings | `BadRequestException`, `UserNotFoundException`, `ShoppingListNotFoundException`, `NoShoppingListPermissionException`, `EMailInUseException`, `PasswordIncorrectException`, `AccountAuthenticationFailedException`, `ResetPasswordCodeMissingException`
+
+| `Migrations/` | EF Core migrations (authored for PostgreSQL) | `InitialCreate`, `StoreListContentInDatabase`, `ReplaceObjectStorageWithPostgresBytea`, `UpgradeToEntityFrameworkCore10`, `AppDbModelSnapshot.cs`
+
+| `Files/`, `wwwroot/` | Static content: `apple-app-site-association` (app-link verification) and web-root files, served with unknown file types allowed | `Files/apple-app-site-association`
+
+| `auth/` (gitignored) | Local secret material mounted at runtime: `secrets.json` and, in Development, `devMode.json` / `dev/credentials.json`; the Apple `.p8` key may be embedded when present | never commit real contents
+
+| `Properties/` | Launch profiles (`launchSettings.json`). Note `--no-launch-profile` keeps the `Program.cs` URL | —
+
+| `k8s/`, `docker-compose.yml`, `Dockerfile`, `scripts/` | Packaging and operations: single API image, Compose stack, Kubernetes manifests, build/deploy/test/smoke scripts | see link:deployment.adoc[Deployment Guide]
+
+| `tests/ShoppingListServer.Tests/` | Integration tests against the real app (SQLite; external systems replaced by fakes) | one test class per area, plus `Support/` factories and fakes — see section 8
+|===
+
+'''
+
+== Composition root: entry point and DI
+
+=== Entry point (`Program.cs`)
+
+image::images/struct-entry-point.svg[Entry point flow: Program.Main through host and configuration setup to the local URL]
+
+////
+Mermaid source for the image above. Regenerate the SVG with:
+  npx -y @mermaid-js/mermaid-cli@11 -i <source-file> -o docs/images/struct-entry-point.svg
+[source,mermaid]
+----
+flowchart LR
+  MAIN["Program.Main"] --> HOST["CreateHostBuilder"]
+  HOST --> CONF["appsettings plus auth/secrets.json"]
+  CONF --> WEB["UseStartup with Startup"]
+  WEB --> URLS["http://0.0.0.0:5677"]
+----
+////
+
+Two non-obvious details:
+
+* File-configuration sources have `ReloadOnChange` forced to `false`. The default watcher can
+  exhaust the host's inotify instance limit in containers and abort startup; configuration is
+  read once at startup instead.
+* The in-code URL `5677` is only the local-source default. The container image overrides it with
+  `--urls http://0.0.0.0:5678`, which wins over `UseUrls`.
+
+=== Registrations (`Startup.ConfigureServices`)
+
+[cols="2,1,3", options="header"]
+|===
+| Registration | Lifetime | Notes
+
+| `IUserService → UserService`, `IRestService → RestService`, `IEMailVerificationService → EMailVerificationService`, `IResetPasswordService → ResetPasswordService`, `IShoppingService → ShoppingService` | Scoped (per request) | the domain services; they share the request-scoped `AppDb`. `ShoppingService` also receives `IUserService`, `IPushNotificationService`, and `IShoppingHub`
+
+| `IUserHub → UserHubService`, `IShoppingHub → ShoppingHubService`, `IPushNotificationService → PushNotificationService`, `IAuthenticationService → AuthenticationService` | Transient | notification and provider adapters. The two hub services resolve their back-reference (`IShoppingService` / `IUserService`) lazily, see the architecture diagram
+
+| `AppDb` via `AddDbContextPool` | Pooled | `UseLazyLoadingProxies`; PostgreSQL via Npgsql (`EnableRetryOnFailure`) or SQLite when `UseSQLite` is true; detailed errors in DEBUG, sensitive-data logging only when explicitly enabled in Development
+|===
+
+Service dependency summary (constructor level):
+
+[cols="2,3", options="header"]
+|===
+| Service | Depends on | Responsibility in one line
+
+| `UserService` | `AppDb`, `IUserHub`, `IAuthenticationService`, `IEMailVerificationService` | registration (local + social), authentication/JWT issuance, profile/password, contacts and share ids, FCM tokens, profile pictures
+| `ShoppingService` | `AppDb`, `IUserService`, `IPushNotificationService`, `IShoppingHub` | lists/items/products/properties, permission checks and grants, share ids, account-wide list cleanup; emits hub + push notifications after writes
+| `AuthenticationService` | `AppSettings`, `IRestService` | talks to Facebook/Google/Apple to validate social tokens
+| `EMailVerificationService` | `AppDb`, `IUserHub` | issues 30-day verification tokens, sends mail, verifies on the browser link, fires `UserEMailVerified`
+| `ResetPasswordService` | `AppDb`, `IUserService`, `IUserHub` | 6-digit reset codes (15-minute expiry), mail, password replacement
+| `ShoppingHubService` | `IHubContext`, lazy `IShoppingService` | serializes users/lists with Newtonsoft (PascalCase JSON strings) and pushes the nine list events to filtered user ids
+| `UserHubService` | `IHubContext`, lazy `IUserService` | pushes `UserEMailVerified` and `ContactAdded`
+| `PushNotificationService` | `AppDb`, `UseFirebase` config | FCM "list added" pushes to registered device tokens
+| `RestService` | — | single shared `HttpClient` GET used by `AuthenticationService`
+|===
+
+'''
+
+== Request lifecycle
+
+image::images/struct-request-lifecycle.svg[Sequence diagram of the request lifecycle from HTTP pipeline through controller and service to database, notifications and response]
+
+////
+Mermaid source for the image above. Regenerate the SVG with:
+  npx -y @mermaid-js/mermaid-cli@11 -i <source-file> -o docs/images/struct-request-lifecycle.svg
+[source,mermaid]
+----
+sequenceDiagram
+  autonumber
+  participant C as Client
+  participant PIPE as HTTP pipeline
+  participant CTRL as Controller
+  participant SVC as Service
+  participant DB as AppDb / PostgreSQL
+  participant HUB as Hub / Push
+  C->>PIPE: HTTPS request with Bearer JWT (hub also accepts access_token)
+  Note over PIPE: Pipeline order is listed in the text below the diagram
+  PIPE->>CTRL: routed action with authenticated claims
+  CTRL->>CTRL: RequestJson.Deserialize with Newtonsoft (case-insensitive)
+  CTRL->>SVC: domain call with caller id
+  SVC->>DB: permission check, query/update with concurrency retry
+  DB-->>SVC: committed (Version and LastChange bumped)
+  SVC->>HUB: notifications for affected users (SignalR / FCM)
+  SVC-->>CTRL: result or typed exception
+  CTRL-->>C: response (REST camelCase, hub payloads PascalCase strings)
+  Note over PIPE,SVC: Typed exceptions map to a message JSON body - details never leak
+----
+////
+
+Step by step:
+
+* **Pipeline (`Startup.Configure`, in order):** optional forwarded-headers (only with
+  `UseForwardedHeaders`, for the ingress in front of the API) → global exception handler →
+  permissive CORS (`AllowAnyOrigin/Method/Header`) → routing → rate limiter → Swagger →
+  authentication → authorization → static files (unknown types served as `text/plain`, needed for
+  `apple-app-site-association`) → HTTPS redirect (only when `AppSettings:UseHttpsRedirect` is
+  `True`) → HSTS → optional Firebase initialization (`UseFirebase`) → endpoints (hub + controllers).
+  Migrations run at the very end of `Configure` (see section 6).
+* **Authentication:** JWT bearer with HS256. Signature and lifetime are validated (2-minute clock
+  skew); issuer/audience are *not*. For the hub path only, an `access_token` query parameter is
+  accepted in addition to the header, because browsers cannot set WebSocket headers.
+* **Controller:** most write actions accept `[FromBody] object` and deserialize with `RequestJson`
+  (Newtonsoft, case-insensitive, tuple-array or tuple-object forms). Guards produce
+  `400 { "message": "InvalidRequest" }` or the specific status message; the controller then
+  delegates and does no database work itself.
+* **Service:** performs the permission/ownership check, mutates through `AppDb`, and on success
+  bumps `ShoppingList.LastChangeServerTime` and `Version`. List mutations run through
+  `WithConcurrencyRetryAsync`, so a stale `Version` retries instead of failing blindly.
+* **Notification:** only after a successful save, the service calls the hub/push services
+  (section 4 of link:communication-overview.adoc[Communication Overview]). A controller therefore
+  never sends SignalR messages directly.
+* **Response:** REST JSON is serialized by ASP.NET Core defaults (camelCase; note `eMail`).
+  SignalR arguments that are JSON *strings* are produced with Newtonsoft (PascalCase) inside the
+  hub services — the two serializations are deliberately different, see the API reference.
+
+'''
+
+== Configuration structure
+
+Configuration is layered; later sources override earlier ones:
+
+[cols="1,2,3", options="header"]
+|===
+| Source | Where | What it provides
+
+| `appsettings.json` | project root (required) | `AppSettings` section (see below), logging, `AllowedHosts`. Contains placeholders (`REPLACE_WITH_...`) that production must override — startup rejects a JWT secret that is a placeholder or shorter than 32 bytes
+
+| `appsettings.Development.json` | project root (Development only) | local-dev values: loopback PostgreSQL host, dev-only JWT secret, `UseSQLite: false`, Redis on `localhost:6379`
+
+| `auth/secrets.json` (+ Development extras) | gitignored local folder, added in `Program.cs` | machine-local secrets that must not enter the Docker image (Apple key, mail password, …); absent files are tolerated (`optional: true`)
+
+| Environment variables | deployment | `AppSettings__Secret`, `AppSettings__DbPassword`, `AppSettings__DbServerAddressDocker`, `AppSettings__UseDocker`, `AppSettings__UseHttpsRedirect`, `AppSettings__NoReplyEMailPassword`, `ConnectionStrings__Redis`, plus the feature switches `UseSQLite`, `UseFirebase`, `UseForwardedHeaders` (double-underscore becomes `:`)
+|===
+
+`AppSettings` (`Models/AppSettings.cs`, strongly typed via `IOptions<AppSettings>`) groups as:
+
+[cols="2,3", options="header"]
+|===
+| Group | Fields
+
+| Security | `Secret` (JWT signing key, ≥ 32 bytes, no `REPLACE_` placeholder)
+
+| Database | `DbServerAddress`, `DbServerAddressDocker`, `DbName`, `DbUser`, `DbPassword`, `UseDocker` (`True` selects the Docker host name)
+
+| Mail | `NoReplyEMailHost`, `NoReplyEMailPort`, `NoReplyEMailAddress`, `NoReplyEMailPassword`
+
+| Social login | `FacebookAppID`, `AppleClientID`, `AppleSignInKeyId`, `AppleTeamId`, `AppleSignInP8SecretResourcePath`, `AppleSignInP8SecretPath`
+
+| Hosting | `UseHttpsRedirect`, `EnableSensitiveDataLogging` (read directly from configuration, not from the typed object)
+|===
+
+'''
+
+== Data structure (summary)
+
+The full schema lives in link:database-integration.adoc[Database Integration]; this section records
+only where the data sits in the architecture.
+
+[cols="2,3", options="header"]
+|===
+| Concern | Structure
+
+| Relational core | `AppDb` exposes `Users`, `ShoppingLists`, `ShoppingListProducts`, and `ProfilePictureData` as DbSets; permissions, contacts, tokens, and `ImageInfo` are reached via `_db.Set<T>()` or navigation properties. Lazy-loading proxies are enabled, so navigation properties are `virtual`
+
+| List content | One `ShoppingListProduct` row per item (unique `(ShoppingListId, ItemName)`, ordered by `Position`), so a count/checked change is a single-row update. `ShoppingListContentMapper` is the only place that translates between stored rows and the wire `ProductList` shape; item identity on the wire remains the item *name*
+
+| Permissions | `ShoppingListPermission` is the composite-key join entity `(ShoppingListId, UserId)` carrying the flags enum; contacts are the composite-key `(UserSourceId, UserTargetId)` join with a `UserContactType`
+
+| Pictures | Bytes in PostgreSQL `bytea` (`ProfilePictureData`, keyed by `UserId`); transformation metadata in `ImageInfo`. The retired object-storage design is gone — no API volume is needed
+
+| Concurrency | `ShoppingList.Version` is an EF concurrency token; every mutation bumps it and `LastChangeServerTime`. Startup migrations are serialized across replicas with a PostgreSQL advisory lock (SQLite uses `EnsureCreated`, since the migrations are authored for PostgreSQL)
+
+| Timestamps | A model-wide value converter forces every `DateTime`/`DateTime?` to UTC on write and read
+
+| Tokens | Verification/reset/contact-share/list-share tokens are `ExpirationToken`-shaped rows with an expiry (list share ids currently never expire: `DateTime.MaxValue`). The JWT itself is stateless (`nameid`/`email`/`role` claims, 30 days) — signature+lifetime validation only; the `User.Token` column records the most recently issued token but is not consulted during validation
+|===
+
+'''
+
+== Deployment structure (summary)
+
+image::images/struct-deployment.svg[Deployment diagram: source to Docker image to Docker Compose and Kubernetes, both fed by environment configuration]
+
+////
+Mermaid source for the image above. Regenerate the SVG with:
+  npx -y @mermaid-js/mermaid-cli@11 -i <source-file> -o docs/images/struct-deployment.svg
+[source,mermaid]
+----
+flowchart LR
+  SRC["Source (net11.0)"] --> IMG["Docker image (port 5678)"]
+  IMG --> COMPOSE["Docker Compose: api, db, redis, adminer"]
+  IMG --> K8S["Kubernetes: 1-5 API replicas (HPA)"]
+  K8S --> ING["Traefik ingress (TLS termination)"]
+  COMPOSE --> CFG["Environment configuration"]
+  K8S --> CFG
+----
+////
+
+* **One image, stateless processes.** The Dockerfile publishes a single `ShoppingListServer.dll`;
+  all durable state is in PostgreSQL, so replicas can be added freely. Redis is required only to
+  fan SignalR events out across replicas (see link:communication-overview.adoc#_scaling_signalr_across_replicas[Scaling SignalR]).
+* **Compose** (`docker-compose.yml`) runs PostgreSQL 16, Redis 7 (in-memory only), the API, and
+  Adminer; database/Redis/Adminer ports bind to loopback only.
+* **Kubernetes** (`k8s/`) adds init containers that wait for PostgreSQL/Redis, a rolling update,
+  HPA bounds of 1–5 replicas, and a Traefik ingress. `scripts/deploy.sh` builds/pushes the image
+  and generates missing secrets.
+* Operational detail (first start, validation gate, troubleshooting) is intentionally kept in
+  link:deployment.adoc[Deployment Guide] only, so this page cannot drift from it.
+
+'''
+
+== Tests structure
+
+Tests live in `tests/ShoppingListServer.Tests/` and run against the real application composition
+(SQLite file database in a temp folder, `UseFirebase=false`, no Redis backplane):
+
+[cols="2,3", options="header"]
+|===
+| File | Covers
+
+| `Support/TestWebApplicationFactory.cs` | `WebApplicationFactory<Program>` harness: in-memory configuration, SQLite `AppDb`, fake replacements for the external adapters, `CreateAuthenticatedClient` / `CreateToken` helpers
+
+| `Support/LiveApiWebApplicationFactory.cs` | same factory over a real Kestrel socket (`UseKestrel(0)`) for end-to-end tests
+
+| `Support/TestDoubles.cs` | fakes: `FakeAuthenticationService`, `FakeEMailVerificationService`, `FakeResetPasswordService`, no-op hub/push doubles. *Caveat:* because e-mail/reset/social are faked, wire captures from the test host can differ from production on those paths (see the API reference notes)
+
+| `UsersApiTests.cs` | registration/authentication, profile, contacts, pictures
+
+| `ShoppingApiTests.cs`, `ShoppingListPersistenceTests.cs` | list/item/product/permission behaviour and the row-mapping persistence guarantees
+
+| `VerificationAndResetApiTests.cs`, `ExternalInputTests.cs` | verification/reset flows and malformed-input handling (oversized uploads, bad types, expired tokens)
+
+| `OpenApiTests.cs` | published Swagger document contains the bearer scheme and every known route/method — the same inventory the API reference is checked against
+
+| `LiveApiTests.cs` | real-HTTP smoke tests through the Kestrel factory
+|===
+
+Run everything with `bash scripts/test.sh` (restore + build + tests + Compose/Kubernetes manifest
+checks), or a single class with
+`dotnet test tests/ShoppingListServer.Tests/ShoppingListServer.Tests.csproj --filter "FullyQualifiedName~<ClassName>"`.
+
+'''
+
+== Key design decisions
+
+These records describe decisions already embodied in the code (several are stated in code
+comments). They are collected here so a future change has to argue against them explicitly,
+rather than rediscover them. Status is `Accepted` unless noted; dates are when the behaviour was
+last verified against the code (`2026-12-12`).
+
+=== D1: REST for commands, SignalR for notifications only
+
+*Context:* clients need authoritative results and error codes for every operation, and other
+clients need to learn about changes live. *Decision:* every read/write is a REST call that returns
+a result; SignalR is used exclusively to push post-write notifications, and the hub exposes no
+client-invokable methods. *Consequences:* a disconnected client silently misses notifications and
+must re-sync over REST (`lists_lastchange` exists for this); conversely there is no second,
+harder-to-authorize command path to secure. See link:communication-overview.adoc[Communication Overview].
+
+=== D2: List items as relational rows, not a JSON document
+
+*Context:* an item's count/checked flag changes frequently; storing the whole list as one JSON
+blob forced a read/parse/write of the entire list per keystroke-scale change. *Decision:* one
+`ShoppingListProduct` row per item, unique by `(ShoppingListId, ItemName)`; the wire shape is
+rebuilt by `ShoppingListContentMapper`, which is the single translation point. *Consequences:*
+single-row updates and DB-enforced name uniqueness, at the cost of keeping the mapper (and its
+normalization rules: null → `""`, missing `imagePath` stays `null`, duplicates collapse to the
+first occurrence) exactly compatible with existing clients.
+
+=== D3: Profile pictures in PostgreSQL `bytea`
+
+*Context:* the previous design used external object storage (MinIO). *Decision:* picture bytes
+live in a `bytea` column on `ProfilePictureData`; the API needs no volume and no extra service.
+*Consequence:* existing MinIO pictures were deliberately *not* migrated (users re-upload); see
+link:database-integration.adoc[Database Integration] for the migration history.
+
+=== D4: Redis backplane for SignalR beyond one replica
+
+*Context:* hub addressing by user id must work when clients are spread over replicas.
+*Decision:* register `AddStackExchangeRedis` only when `ConnectionStrings:Redis` is set.
+*Consequences:* a local single instance needs no Redis; multi-replica deployments get
+cluster-wide delivery without sticky sessions, and Redis loss degrades to per-replica delivery
+rather than data loss (PostgreSQL stays authoritative).
+
+=== D5: Stateless JWT validation, token column informational
+
+*Context:* tokens are bearer credentials valid for 30 days. *Decision:* validate signature and
+lifetime only (2-minute skew, no issuer/audience); store the latest issued token on the user row
+for diagnostics. *Consequences:* previously issued tokens remain valid until expiry even after a
+re-login issues a new one — revocation is not retransmission-based. Startup additionally rejects
+placeholder/short signing keys.
+
+=== D6: Loosely-typed request bodies for client compatibility
+
+*Context:* existing mobile clients send tuple payloads as JSON arrays or as `item1/item2` objects,
+with varying property casing. *Decision:* controllers accept `[FromBody] object` and deserialize
+with Newtonsoft via `RequestJson` (case-insensitive, both tuple forms), while responses use
+System.Text.Json defaults. *Consequences:* the wire contract has two documented serializations
+(REST camelCase, SignalR-string PascalCase) that must not be "unified" casually; malformed bodies
+degrade to `400` instead of 500s.
+
+=== D7: One global exception mapping, no detail leakage
+
+*Context:* domain exceptions carry the client-facing `StatusMessages` token; internal exception
+text (SQL, paths, stack traces) must never reach clients. *Decision:* a single `UseExceptionHandler`
+in `Startup` maps each typed exception to its status code and `{ "message": "..." }` body and logs
+`5xx` server-side only. *Consequence:* new domain failures must be added there (or via
+`BadRequestException` with its client message) to get their intended status code; anything unmapped
+becomes `500 SomethingWentWrong`.
