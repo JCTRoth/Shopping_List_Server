@@ -20,7 +20,7 @@ using ShoppingListServer.Tests.Support;
 
 namespace ShoppingListServer.Tests.Support;
 
-public sealed class TestWebApplicationFactory : WebApplicationFactory<Program>
+public class TestWebApplicationFactory : WebApplicationFactory<Program>
 {
     public const string JwtSecret = "integration-test-secret-for-shopping-list-server";
 
@@ -106,7 +106,15 @@ public sealed class TestWebApplicationFactory : WebApplicationFactory<Program>
 
     public HttpClient CreateAuthenticatedClient(TestUser user)
     {
-        var client = CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+        // The no-argument CreateClient() replaces the default base address with the
+        // real Kestrel address. Passing a fresh options object would bypass that
+        // rewrite, so start the server first and copy its resolved address.
+        StartServer();
+        var client = CreateClient(new WebApplicationFactoryClientOptions
+        {
+            AllowAutoRedirect = false,
+            BaseAddress = ClientOptions.BaseAddress
+        });
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", CreateToken(user));
         return client;
     }
