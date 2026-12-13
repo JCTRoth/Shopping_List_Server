@@ -13,6 +13,11 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 INHERITED_TAG="${TAG:-}"
 INHERITED_REGISTRY="${REGISTRY:-}"
 INHERITED_YOURUSER="${YOURUSER:-}"
+INHERITED_GHCR_TOKEN="${GHCR_TOKEN:-}"
+INHERITED_JWT_SECRET="${JWT_SECRET:-}"
+INHERITED_DB_PASSWORD="${DB_PASSWORD:-}"
+INHERITED_MAIL_PASSWORD="${MAIL_PASSWORD:-}"
+INHERITED_KUBECONFIG="${KUBECONFIG:-}"
 
 if [ -f "$REPO_ROOT/.env.deploy" ]; then
   # shellcheck disable=SC1091
@@ -27,8 +32,20 @@ fi
 [ -n "$INHERITED_TAG" ] && TAG="$INHERITED_TAG"
 [ -n "$INHERITED_REGISTRY" ] && REGISTRY="$INHERITED_REGISTRY"
 [ -n "$INHERITED_YOURUSER" ] && YOURUSER="$INHERITED_YOURUSER"
+[ -n "$INHERITED_GHCR_TOKEN" ] && GHCR_TOKEN="$INHERITED_GHCR_TOKEN"
+[ -n "$INHERITED_JWT_SECRET" ] && JWT_SECRET="$INHERITED_JWT_SECRET"
+[ -n "$INHERITED_DB_PASSWORD" ] && DB_PASSWORD="$INHERITED_DB_PASSWORD"
+[ -n "$INHERITED_MAIL_PASSWORD" ] && MAIL_PASSWORD="$INHERITED_MAIL_PASSWORD"
+[ -n "$INHERITED_KUBECONFIG" ] && KUBECONFIG="$INHERITED_KUBECONFIG"
 
-REGISTRY="${REGISTRY:-ghcr.io/${YOURUSER:-danielroth1}}"
+: "${YOURUSER:?Set YOURUSER in .env.deploy (see .env.deploy.example)}"
+: "${GHCR_TOKEN:?Set GHCR_TOKEN in .env.deploy (see .env.deploy.example)}"
+if [ "$GHCR_TOKEN" = "ghp_yourTokenHere" ]; then
+  echo "ERROR: GHCR_TOKEN is still the example placeholder; set a real token in .env.deploy or the environment." >&2
+  exit 1
+fi
+
+REGISTRY="${REGISTRY:-ghcr.io/${YOURUSER}}"
 IMAGE="${REGISTRY}/${PROJECT}"
 TAG="${TAG:-latest}"
 REGISTRY_HOST="${REGISTRY%%/*}"
@@ -36,9 +53,6 @@ REGISTRY_HOST="${REGISTRY%%/*}"
 # build-push.sh runs as a child process and must use the same registry/tag that
 # this script later passes to `kubectl set image`.
 export REGISTRY TAG YOURUSER
-
-: "${YOURUSER:?Set YOURUSER in .env.deploy (see .env.deploy.example)}"
-: "${GHCR_TOKEN:?Set GHCR_TOKEN in .env.deploy (see .env.deploy.example)}"
 
 KUBECONFIG="${KUBECONFIG:-$HOME/.kube/k3s-erp.yaml}"
 export KUBECONFIG
