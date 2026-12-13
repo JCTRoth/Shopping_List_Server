@@ -22,6 +22,7 @@ export DB_USER=shoppinglist
 export DB_PASSWORD=smoke-test-password
 export JWT_SECRET=smoke-test-secret-0123456789abcdef0123456789abcdef
 export USE_HTTPS_REDIRECT=False
+export API_BIND=127.0.0.1
 export API_PORT DB_PORT REDIS_PORT ADMINER_PORT
 
 cleanup() {
