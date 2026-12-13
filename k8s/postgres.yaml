@@ -39,6 +39,8 @@ spec:
           ports:
             - containerPort: 5432
           env:
+            # Must match AppSettings__DbName / AppSettings__DbUser in k8s/configmap.yaml
+            # (scripts/test.sh checks this).
             - name: POSTGRES_DB
               value: "shoppinglistserver"
             - name: POSTGRES_USER

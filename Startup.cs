@@ -190,7 +190,11 @@ namespace ShoppingListServer
             // PostgreSQL database
             // Npgsql.EntityFrameworkCore.PostgreSQL: https://www.npgsql.org/efcore/
             // A PostgreSQL database must be setup in the system with a name and user access specified in appsettings.json
-            string dbServerAddress = appSettings.UseDocker == "False" ? appSettings.DbServerAddress : appSettings.DbServerAddressDocker;
+            // Accept any casing of true/false (bool.TryParse); anything unparsable keeps the
+            // previous default of using the Docker host. A plain == "False" comparison
+            // silently treated lowercase "false" as Docker.
+            bool useDocker = !bool.TryParse(appSettings.UseDocker, out bool parsedUseDocker) || parsedUseDocker;
+            string dbServerAddress = useDocker ? appSettings.DbServerAddressDocker : appSettings.DbServerAddress;
 
             // Build the connection string with the strongly typed builder so that
             // values containing semicolons or special characters are escaped.
@@ -337,7 +341,7 @@ namespace ShoppingListServer
 
             var appSettingsSection = Configuration.GetSection("AppSettings");
             var appSettings = appSettingsSection.Get<AppSettings>();
-            if (appSettings.UseHttpsRedirect == "True")
+            if (bool.TryParse(appSettings.UseHttpsRedirect, out bool useHttpsRedirect) && useHttpsRedirect)
                 app.UseHttpsRedirection();
 #if DEBUG
             // This overwrites the exception handler from the call app.UseExceptionHandler() above.

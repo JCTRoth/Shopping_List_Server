@@ -117,7 +117,7 @@ Reading the diagram:
 
 | `Files/`, `wwwroot/` | Static content: `apple-app-site-association` (app-link verification) and web-root files, served with unknown file types allowed | `Files/apple-app-site-association`
 
-| `auth/` (gitignored) | Local secret material mounted at runtime: `secrets.json` and, in Development, `devMode.json` / `dev/credentials.json`; the Apple `.p8` key may be embedded when present | never commit real contents
+| `auth/` (gitignored) | Local secret material mounted at runtime: `secrets.json` and, in Development, `devMode.json` / `dev/credentials.json`; the Apple `.p8` key is read from disk at runtime and is intentionally not embedded in the assembly or Docker image | never commit real contents
 
 | `Properties/` | Launch profiles (`launchSettings.json`). Note `--no-launch-profile` keeps the `Program.cs` URL | —
 
@@ -275,7 +275,7 @@ Configuration is layered; later sources override earlier ones:
 
 | Mail | `NoReplyEMailHost`, `NoReplyEMailPort`, `NoReplyEMailAddress`, `NoReplyEMailPassword`
 
-| Social login | `FacebookAppID`, `AppleClientID`, `AppleSignInKeyId`, `AppleTeamId`, `AppleSignInP8SecretResourcePath`, `AppleSignInP8SecretPath`
+| Social login | `AppleClientID`, `AppleSignInKeyId`, `AppleTeamId`, `AppleSignInP8SecretPath` (Facebook needs no app-id setting; its token check uses the user access token only)
 
 | Hosting | `UseHttpsRedirect`, `EnableSensitiveDataLogging` (read directly from configuration, not from the typed object)
 |===

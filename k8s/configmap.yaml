@@ -6,7 +6,8 @@ metadata:
 data:
   # ── Hosting ───────────────────────────────────────────────────────────────
   ASPNETCORE_ENVIRONMENT: "Production"
-  ASPNETCORE_URLS: "http://0.0.0.0:5678"
+  # Listening port is set by the container entrypoint (--urls ...:5678 in the
+  # Dockerfile); an ASPNETCORE_URLS entry here would silently be overridden.
   # Nothing to redirect to: TLS is terminated by Traefik in front of the pod.
   AppSettings__UseHttpsRedirect: "False"
   # Trust Traefik's X-Forwarded-For so rate limiting is per client, not per ingress pod.
@@ -18,6 +19,7 @@ data:
   # ── Database (PostgreSQL container "shoppinglist-api-postgres") ───────────
   AppSettings__UseDocker: "True"
   AppSettings__DbServerAddressDocker: "Host=shoppinglist-api-postgres;Port=5432;"
+  # Must match POSTGRES_DB / POSTGRES_USER in k8s/postgres.yaml (scripts/test.sh checks this).
   AppSettings__DbName: "shoppinglistserver"
   AppSettings__DbUser: "shoppinglist"
 

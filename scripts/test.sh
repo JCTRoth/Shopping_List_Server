@@ -162,6 +162,59 @@ for ingress_name, ingress in ingresses.items():
             if port not in ports:
                 fail(f"Ingress {ingress_name} targets {service_name}:{port}, which the Service does not expose")
 
+# Secret keys: scripts/deploy.sh must create exactly the keys the manifests consume.
+deploy_sh = Path("scripts/deploy.sh").read_text(encoding="utf-8")
+created_keys = set(re.findall(r"--from-literal=([A-Za-z0-9_]+)=", deploy_sh))
+consumed_keys = set()
+for deployment in deployments.values():
+    cspec = deployment.get("spec", {}).get("template", {}).get("spec", {})
+    for container in cspec.get("containers", []):
+        for env in container.get("env", []):
+            key = ((env.get("valueFrom") or {}).get("secretKeyRef") or {}).get("key")
+            if key:
+                consumed_keys.add(key)
+if created_keys != consumed_keys:
+    fail(
+        f"Secret keys created by scripts/deploy.sh {sorted(created_keys)} do not match "
+        f"keys consumed by the manifests {sorted(consumed_keys)}"
+    )
+
+# Database name/user: ConfigMap (API side) must match the PostgreSQL container env.
+postgres = deployments.get("shoppinglist-api-postgres")
+if configmap and postgres:
+    cm_data = configmap.get("data") or {}
+    pg_env = {}
+    for container in postgres.get("spec", {}).get("template", {}).get("spec", {}).get("containers", []):
+        for env in container.get("env", []):
+            if "value" in env:
+                pg_env[env.get("name")] = env.get("value")
+    if cm_data.get("AppSettings__DbName") != pg_env.get("POSTGRES_DB"):
+        fail("ConfigMap AppSettings__DbName does not match POSTGRES_DB in k8s/postgres.yaml")
+    if cm_data.get("AppSettings__DbUser") != pg_env.get("POSTGRES_USER"):
+        fail("ConfigMap AppSettings__DbUser does not match POSTGRES_USER in k8s/postgres.yaml")
+
+# Listening port: Dockerfile, containerPort, Service targetPort and probes must agree.
+api = deployments.get("shoppinglist-api")
+if api:
+    api_spec = api.get("spec", {}).get("template", {}).get("spec", {})
+    api_container = (api_spec.get("containers") or [{}])[0]
+    container_port = ((api_container.get("ports") or [{}])[0]).get("containerPort")
+    api_service = services.get("shoppinglist-api-service") or {}
+    service_target = ((api_service.get("spec", {}).get("ports") or [{}])[0]).get("targetPort")
+    if container_port != service_target:
+        fail(f"API containerPort {container_port} != Service targetPort {service_target}")
+    for probe_name in ("startupProbe", "readinessProbe", "livenessProbe"):
+        probe_port = (((api_container.get(probe_name) or {}).get("tcpSocket") or {}).get("port"))
+        if probe_port is not None and probe_port != container_port:
+            fail(f"API {probe_name} port {probe_port} != containerPort {container_port}")
+    dockerfile = Path("Dockerfile").read_text(encoding="utf-8")
+    expose_match = re.search(r"^EXPOSE (\d+)", dockerfile, re.M)
+    entrypoint_match = re.search(r'"--urls", "http://0\.0\.0\.0:(\d+)"', dockerfile)
+    if not expose_match or int(expose_match.group(1)) != container_port:
+        fail("Dockerfile EXPOSE port does not match the API containerPort")
+    if not entrypoint_match or int(entrypoint_match.group(1)) != container_port:
+        fail("Dockerfile entrypoint --urls port does not match the API containerPort")
+
 # HPA/PDB -> Deployment.
 for hpa_name, hpa in hpas.items():
     target = hpa.get("spec", {}).get("scaleTargetRef", {}).get("name")

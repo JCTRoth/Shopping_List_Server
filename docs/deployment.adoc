@@ -84,6 +84,16 @@ Redis, then rolls out the API. TLS terminates at the Traefik ingress. The Config
 forwarded headers so request rate limiting uses the real client address; keep the API behind the
 ingress (the NetworkPolicy already restricts direct access) so those headers cannot be spoofed.
 
+Prerequisites in the cluster: cert-manager with a `ClusterIssuer` named `letsencrypt-prod` (the
+Ingress references it, and the TLS Secret it provisions), Traefik as ingress class `traefik`, and a
+default StorageClass for the PostgreSQL PVC. A plain `kubectl apply -f k8s/` is not sufficient on
+its own: the API Deployment needs the `ghcr-secret` pull secret that `scripts/deploy.sh` creates.
+
+WARNING: Changing `DB_PASSWORD` in `.env.deploy` does not rotate the PostgreSQL password once the
+data directory exists (the Postgres image only applies it on first initialization). The deploy
+script warns when the provided value differs from the existing Secret; rotate the password inside
+PostgreSQL (`ALTER USER`) or reset the PVC instead.
+
 The deploy script removes the retired MinIO deployment, service, ingress, PVC, and secret after the
 PostgreSQL-backed API has rolled out. This discards the old profile pictures as agreed. Legacy MySQL
 resources in the old `shopping-list` namespace are not deleted automatically; inspect and remove

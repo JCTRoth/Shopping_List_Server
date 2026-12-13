@@ -31,9 +31,10 @@ COPY --from=build-env /app/out .
 # itself is stateless and needs no volume. Apple/Firebase credentials are
 # excluded from the build context and must be mounted at runtime when enabled.
 
-# The app listens on port 5678. --urls (command line) wins over UseUrls() in Program.cs.
+# The app listens on port 5678. The --urls entrypoint argument is the single
+# authority for the port (it wins over ASPNETCORE_URLS and UseUrls()), so do
+# not re-declare the URL in environment variables in deployments.
 EXPOSE 5678
-ENV ASPNETCORE_URLS=http://0.0.0.0:5678
 
 ENTRYPOINT ["dotnet", "ShoppingListServer.dll", "--urls", "http://0.0.0.0:5678"]
 

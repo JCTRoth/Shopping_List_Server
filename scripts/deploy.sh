@@ -8,6 +8,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # ── Load shared config ────────────────────────────────────────────────────
+# Values passed explicitly through the environment (e.g. the VS Code tag
+# prompt) must win over .env.deploy, so remember them across the sourcing.
+INHERITED_TAG="${TAG:-}"
+INHERITED_REGISTRY="${REGISTRY:-}"
+INHERITED_YOURUSER="${YOURUSER:-}"
+
 if [ -f "$REPO_ROOT/.env.deploy" ]; then
   # shellcheck disable=SC1091
   source "$REPO_ROOT/.env.deploy"
@@ -17,6 +23,10 @@ elif [ -f "$REPO_ROOT/../.env.deploy" ]; then
 else
   echo "WARNING: .env.deploy not found — copy .env.deploy.example and set YOURUSER and GHCR_TOKEN"
 fi
+
+[ -n "$INHERITED_TAG" ] && TAG="$INHERITED_TAG"
+[ -n "$INHERITED_REGISTRY" ] && REGISTRY="$INHERITED_REGISTRY"
+[ -n "$INHERITED_YOURUSER" ] && YOURUSER="$INHERITED_YOURUSER"
 
 REGISTRY="${REGISTRY:-ghcr.io/${YOURUSER:-danielroth1}}"
 IMAGE="${REGISTRY}/${PROJECT}"
@@ -73,7 +83,11 @@ read_secret() {
     -o go-template="{{ index .data \"$1\" }}" 2>/dev/null | openssl base64 -d -A 2>/dev/null || true
 }
 
-JWT_SECRET="${JWT_SECRET:-$(read_secret AppSettings__Secret)}"
+EXISTING_JWT_SECRET="$(read_secret AppSettings__Secret)"
+if [ -n "$JWT_SECRET" ] && [ -n "$EXISTING_JWT_SECRET" ] && [ "$JWT_SECRET" != "$EXISTING_JWT_SECRET" ]; then
+  echo "WARNING: JWT_SECRET in .env.deploy differs from the existing cluster secret. Running pods keep the old key until they restart (kubectl rollout restart deployment/$PROJECT)."
+fi
+JWT_SECRET="${JWT_SECRET:-$EXISTING_JWT_SECRET}"
 if [ -z "$JWT_SECRET" ]; then
   JWT_SECRET="$(openssl rand -base64 48 | tr -d '\n')"
   echo "▶ Generated a new JWT signing key"
@@ -81,7 +95,11 @@ else
   echo "▶ Reusing existing JWT signing key"
 fi
 
-DB_PASSWORD="${DB_PASSWORD:-$(read_secret AppSettings__DbPassword)}"
+EXISTING_DB_PASSWORD="$(read_secret AppSettings__DbPassword)"
+if [ -n "$DB_PASSWORD" ] && [ -n "$EXISTING_DB_PASSWORD" ] && [ "$DB_PASSWORD" != "$EXISTING_DB_PASSWORD" ]; then
+  echo "WARNING: DB_PASSWORD in .env.deploy differs from the existing cluster secret. PostgreSQL ignores POSTGRES_PASSWORD on an already-initialized data directory, so the database keeps the old password and the API will fail to authenticate. Rotate it inside PostgreSQL (ALTER USER) or reset the PVC instead."
+fi
+DB_PASSWORD="${DB_PASSWORD:-$EXISTING_DB_PASSWORD}"
 if [ -z "$DB_PASSWORD" ]; then
   DB_PASSWORD="$(openssl rand -hex 24)"
   echo "▶ Generated a new database password"

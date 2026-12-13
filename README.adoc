@@ -112,8 +112,11 @@ setup the VS Code configurations use, and it is what makes breakpoints in `Contr
    ```
    cp .env.example .env
    docker compose up -d --no-deps db redis adminer
-   dotnet run --project WebApi.csproj --no-launch-profile
+   ASPNETCORE_ENVIRONMENT=Development dotnet run --project WebApi.csproj --no-launch-profile
    ```
+   The `ASPNETCORE_ENVIRONMENT=Development` prefix is required: without it the API runs as
+   Production, uses the placeholder secret in `appsettings.json`, and refuses to start. (The VS Code
+   **local: start** task sets it for you; a `.env` file alone is not loaded by `dotnet run`.)
    The example `.env` already contains the development-only database password and JWT key used by
    `appsettings.Development.json`, so no edits are required for a localhost stack.
    `--no-launch-profile` keeps the URL from [`Program.cs`](Program.cs); the profile in
@@ -160,7 +163,11 @@ curl -I http://<server-address>:5678/users/test
 ```
 
 `API_PORT` in `.env` changes the published API host port; the container always listens on 5678.
-Terminate TLS at a reverse proxy in front of the API.
+Terminate TLS at a reverse proxy in front of the API. Note that unlike the loopback-only
+PostgreSQL/Redis/Adminer ports, the API port is published on all interfaces — firewall it or
+restrict it to your proxy if the server is reachable from the internet. Set
+`USE_FORWARDED_HEADERS=True` in `.env` only when such a trusted proxy is in front, so rate
+limiting uses the real client address.
 
 === External Server without Docker
 
@@ -172,7 +179,10 @@ Terminate TLS at a reverse proxy in front of the API.
    ```
    export AppSettings__Secret='<at-least-32-byte-random-secret>'
    export AppSettings__DbPassword='<database-password>'
+   export AppSettings__UseHttpsRedirect='False'
    ```
+   `UseHttpsRedirect` must be disabled here: `appsettings.json` defaults it to `True`, but this
+   setup serves plain HTTP on port 5677 with no TLS certificate, so the redirect would break the API.
 3. Build and run:
    ```
    dotnet publish -c Release -o out

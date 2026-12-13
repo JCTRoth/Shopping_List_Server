@@ -32,6 +32,11 @@ legacy MySQL resources or PVCs in the old `shopping-list` namespace.
 - `openssl` for generating and reading deployment secrets
 - DNS `A` record for `api.shopping-now.net` pointing to the k3s server
 - GHCR credentials with `read:packages` and `write:packages`
+- cert-manager installed in the cluster with a `ClusterIssuer` named `letsencrypt-prod`
+  (the Ingress in `k8s/ingress.yaml` references it; without it, TLS provisioning stalls)
+- Traefik as the ingress controller (`ingressClassName: traefik`); its pods are expected in the
+  `kube-system` namespace with label `app.kubernetes.io/name=traefik` (see `k8s/networkpolicy.yaml`)
+- A default StorageClass in the cluster for the PostgreSQL PVC (`k8s/postgres.yaml` does not name one)
 
 Log in to GHCR before deploying:
 
@@ -74,6 +79,17 @@ KUBECONFIG=~/.kube/k3s-erp.yaml kubectl logs -n shoppinglist-api -f deploy/shopp
 
 The API is available at `https://api.shopping-now.net`. TLS certificate provisioning may take a few
 minutes on a first deployment.
+
+## Caveats
+
+- **Plain `kubectl apply -f k8s/` is not a complete deployment:** the API Deployment references the
+  `ghcr-secret` pull secret and the bootstrap image `ghcr.io/danielroth1/shoppinglist-api:latest`.
+  Use `scripts/deploy.sh` (it creates the pull secret and points the Deployment at the image it built).
+- **Changing `DB_PASSWORD` does not rotate the database password:** PostgreSQL only applies
+  `POSTGRES_PASSWORD` when the data directory is first initialized. If you change `DB_PASSWORD` in
+  `.env.deploy` for an existing cluster, the API will use the new password while PostgreSQL keeps the
+  old one and authentication fails. Rotate the password inside PostgreSQL (`ALTER USER`) or reset the
+  PVC; `scripts/deploy.sh` warns when the provided value differs from the existing Secret.
 
 ## Optional application credentials
 

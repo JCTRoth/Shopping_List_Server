@@ -64,11 +64,9 @@ public class TestWebApplicationFactory : WebApplicationFactory<Program>
                 ["AppSettings:DbPassword"] = "",
                 ["AppSettings:UseHttpsRedirect"] = "False",
                 ["AppSettings:UseDocker"] = "False",
-                ["AppSettings:FacebookAppID"] = "test-facebook-app",
                 ["AppSettings:AppleClientID"] = "test-apple-client",
                 ["AppSettings:AppleSignInKeyId"] = "test-apple-key",
                 ["AppSettings:AppleTeamId"] = "test-apple-team",
-                ["AppSettings:AppleSignInP8SecretResourcePath"] = "auth/AuthKey_HQW3PG254R.p8",
                 ["AppSettings:AppleSignInP8SecretPath"] = "auth/AuthKey_HQW3PG254R.p8",
                 ["AppSettings:EnableSensitiveDataLogging"] = "false"
             });

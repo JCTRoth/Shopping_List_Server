@@ -47,12 +47,10 @@
     <None Remove="files\AuthKey_488JJZA452.p8" />
     <None Remove="Files\AuthKey_REPLACE_WITH_APPLE_KEY_ID.p8" />
   </ItemGroup>
-  <ItemGroup>
-    <!-- Apple sign-in key is read from disk at runtime (AppSettings:AppleSignInP8SecretPath),
-         so it is only embedded when the (secret) file is present. -->
-    <EmbeddedResource Include="auth\AuthKey_HQW3PG254R.p8" Condition="Exists('auth\AuthKey_HQW3PG254R.p8')" />
-  </ItemGroup>
-  
+  <!-- The Apple sign-in key is read from disk at runtime
+       (AppSettings:AppleSignInP8SecretPath); it is intentionally not embedded
+       or copied into the Docker image. -->
+
   <ItemGroup>
     <Content Include="wwwroot\**\*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>

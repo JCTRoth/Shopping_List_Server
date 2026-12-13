@@ -47,6 +47,9 @@ services:
       AppSettings__UseDocker: "True"
       AppSettings__UseHttpsRedirect: ${USE_HTTPS_REDIRECT:-False}
       AppSettings__NoReplyEMailPassword: ${MAIL_PASSWORD:-}
+      # Only enable when a trusted reverse proxy is in front of the API;
+      # otherwise clients could spoof X-Forwarded-For (rate limiting).
+      UseForwardedHeaders: ${USE_FORWARDED_HEADERS:-false}
       ConnectionStrings__Redis: "redis:6379,abortConnect=false"
     ports:
       - "${API_PORT:-5678}:5678"
