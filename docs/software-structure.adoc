@@ -277,7 +277,7 @@ Configuration is layered; later sources override earlier ones:
 
 | Social login | `AppleClientID`, `AppleSignInKeyId`, `AppleTeamId`, `AppleSignInP8SecretPath` (Facebook needs no app-id setting; its token check uses the user access token only)
 
-| Hosting | `UseHttpsRedirect`, `EnableSensitiveDataLogging` (read directly from configuration, not from the typed object)
+| Hosting | `UseHttpsRedirect` (typed `AppSettings` value); `EnableSensitiveDataLogging` (read directly from configuration)
 |===
 
 '''
