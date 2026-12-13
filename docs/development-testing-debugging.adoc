@@ -42,7 +42,7 @@ Ports at a glance (the single most common source of "connection refused" confusi
 
 | API from source on the host | `5677` | Set in `Program.cs` (`UseUrls`); `--no-launch-profile` keeps it (profiles would use 5000/5001)
 | API in a container | `5678` | Set by the Dockerfile entrypoint (`--urls`); overrides `ASPNETCORE_URLS` and `UseUrls`
-| API via Compose | `API_PORT` (default `5678`) → container `5678` | Published on all interfaces, unlike the loopback-only services below
+| API via Compose | `API_PORT` (default `5678`) → container `5678` | Loopback only by default (`API_BIND`, normally `127.0.0.1`)
 | PostgreSQL | `DB_PORT` (default `5432`, loopback only) → `5432` | Host-source runs connect to `localhost:5432` from `appsettings.Development.json`
 | Redis | `REDIS_PORT` (default `6379`, loopback only) → `6379` | SignalR backplane; a single local instance also works without it
 | Adminer | `ADMINER_PORT` (default `8080`, loopback only) → `8080` | Sign in with server `db`, user `shoppinglist`, password from `DB_PASSWORD`
@@ -61,7 +61,7 @@ Ports at a glance (the single most common source of "connection refused" confusi
 cp .env.example .env
 docker compose up -d --no-deps db redis adminer
 ASPNETCORE_ENVIRONMENT=Development dotnet run --project WebApi.csproj --no-launch-profile
-curl -i http://localhost:5677/users/test
+curl -I http://localhost:5677/users/test
 ----
 
 * The `.env.example` values are development-only and intentionally match
@@ -94,7 +94,7 @@ VS Code equivalents (`.vscode/tasks.json` / `.vscode/launch.json`):
 [source,bash]
 ----
 docker compose up --build -d
-curl -i http://localhost:5678/users/test
+curl -I http://localhost:5678/users/test
 docker compose logs -f shoppinglistserver
 docker compose down        # add -v to also delete the database volume
 ----
@@ -128,11 +128,14 @@ container appear in the working tree.
 | All integration tests | `dotnet test tests/ShoppingListServer.Tests/ShoppingListServer.Tests.csproj` | 39 tests against the real app composition; SQLite temp database, email/social/push/hub services replaced by fakes (see the caveat below)
 | One test class | `dotnet test tests/ShoppingListServer.Tests/ShoppingListServer.Tests.csproj --filter "FullyQualifiedName~LiveApiTests"` | Classes: `UsersApiTests`, `ShoppingApiTests`, `ShoppingListPersistenceTests`, `VerificationAndResetApiTests`, `ExternalInputTests`, `OpenApiTests` (Swagger document + complete route inventory), `LiveApiTests` (real Kestrel socket on an ephemeral port)
 | Full validation gate | `bash scripts/test.sh` (VS Code task **test**) | Release build + all tests + Compose config (base and debug) + Kubernetes checks (references, Secret-key parity between `scripts/deploy.sh` and the manifests, ConfigMap↔Postgres DB name/user parity, port consistency Dockerfile↔containerPort↔Service↔probes) + shell syntax + secret hygiene (`.env`/`.env.deploy` ignored and untracked, Docker context excludes `auth/`) + retired MinIO/MySQL scan
-| Deployment smoke test | `bash scripts/smoke-test.sh` | Isolated Compose project on ports 15678/15432/16379/18080; builds the real image, waits for `GET /users/test`, verifies the `ProfilePictureData.Data` `bytea` migration and Redis `PING`, then tears down including its volume. Requires a reachable Docker daemon
+| Deployment smoke test | `bash scripts/smoke-test.sh` | Isolated Compose project on ports 15678/15432/16379/18080; builds the real image, waits for `HEAD /users/test`, verifies the `ProfilePictureData.Data` `bytea` migration and Redis `PING`, then tears down including its volume. Requires a reachable Docker daemon
+| Full Docker E2E | `bash scripts/e2e-docker.sh` | Builds and starts an isolated API/PostgreSQL/Redis/Adminer stack on free loopback ports, runs the complete live API flow (`scripts/e2e-api-test.py`), verifies persisted SQL rows, migrations, Redis backplane clients, container config, and port isolation, then removes the project and volume. The Docker daemon itself is not stopped
 | Resolved Compose config | `DB_PASSWORD=x JWT_SECRET=<at-least-32-chars> docker compose config` | Prints the effective merged configuration (env, ports, volumes) without running anything — the fastest way to verify what a service will actually receive
 |===
 
-Caveats worth knowing:
+The high-level suites are deliberately outside `scripts/test.sh`: they build images, start real
+databases, and take minutes. Use them when changing the Dockerfile, Compose/Kubernetes manifests,
+configuration keys, migrations, or deployment scripts.
 
 * The test host replaces e-mail verification, password reset, social authentication, push
   notifications, and the hub services with fakes (`tests/ShoppingListServer.Tests/Support/TestDoubles.cs`).
@@ -171,7 +174,7 @@ docker compose ps                       # container state and health
 docker compose logs -f shoppinglistserver db redis
 docker compose exec db psql -U shoppinglist -d shoppinglistserver
 docker compose exec redis redis-cli ping
-curl -i http://localhost:5678/users/test   # container loop; 5677 is the host-source loop
+curl -I http://localhost:5678/users/test   # container loop; 5677 is the host-source loop
 ----
 
 === Kubernetes debugging
@@ -210,12 +213,12 @@ kubectl exec -n shoppinglist-api deploy/shoppinglist-api-redis -- redis-cli ping
 |===
 | Symptom | Check first
 
-| `ImagePullBackOff` / `ErrImagePull` | The `ghcr-secret` pull secret exists (only `scripts/deploy.sh` creates it — a plain `kubectl apply -f k8s/` does not), the bootstrap image `ghcr.io/danielroth1/shoppinglist-api:latest` is pullable with it, and the GHCR token has package read permission. `kubectl describe pod` names the failing image/secret
+| `ImagePullBackOff` / `ErrImagePull` | The `ghcr-secret` pull secret exists (only `scripts/deploy.sh` creates it — a plain `kubectl apply -f k8s/` does not), and the rendered image is pullable with it. The raw manifest intentionally carries the non-pullable `example.invalid/shoppinglist-api:latest` placeholder until `deploy.sh` renders the built image. `kubectl describe pod` names the failing image/secret
 | `CrashLoopBackOff` at startup | Previous-container logs. Usual causes: JWT secret is a placeholder or shorter than 32 bytes (`ValidateJwtSecret` in `Startup.cs`); database authentication failure (wrong `DB_PASSWORD` — including the rotation trap: after changing the Secret, an already-initialized PostgreSQL data directory keeps the old password, see the Deployment Guide); connection string pointing at the wrong host (`UseDocker` selects `DbServerAddressDocker`: `db` in Compose, `shoppinglist-api-postgres` in Kubernetes)
 | Pod stuck in `Init:0/1` | The API init containers wait with `nc -z` for PostgreSQL (5432) and Redis (6379) Services. Check those Deployments' readiness (`kubectl get pods`, their logs) and the Service names in `k8s/configmap.yaml`
 | Pod running but never ready | The startup probe allows ~3 minutes (migrations run at startup); afterwards readiness/liveness are TCP checks on 5678. If the entrypoint port and probe/container ports diverge, the pod never becomes ready — `scripts/test.sh` now checks this consistency
 | OK via `kubectl port-forward`, 404/failing via `https://api.shopping-now.net` | Ingress layer, not the app: cert-manager `letsencrypt-prod` ClusterIssuer and the resulting TLS Secret, Traefik ingress class, DNS `A` record for `api.shopping-now.net`
-| Connection refused locally | Wrong loop/port: host source = 5677, container/Compose = 5678 (entrypoint `--urls` wins over `ASPNETCORE_URLS` and `UseUrls`). Also check `docker compose ps` — the API publishes on all interfaces, the databases on loopback only
+| Connection refused locally | Wrong loop/port: host source = 5677, container/Compose = 5678 (entrypoint `--urls` wins over `ASPNETCORE_URLS` and `UseUrls`). Also check `docker compose ps` — all Compose host ports, including the API, bind loopback unless `API_BIND` is overridden
 | SignalR events not reaching clients on other replicas | Redis backplane not configured (`ConnectionStrings__Redis` empty ⇒ each replica only reaches its own clients). A single replica works without Redis; multi-replica Kubernetes requires it. Events are also never replayed — a reconnected client must re-sync over REST
 | Rate limiting behaves per-proxy instead of per-client | `UseForwardedHeaders` is enabled in Kubernetes but disabled by default in Compose (set `USE_FORWARDED_HEADERS=True` in `.env` only behind a trusted proxy)
 | Works from source, fails in container (or vice versa) | Diff the resolved configuration (above). Frequent causes: `ASPNETCORE_ENVIRONMENT` (the `appsettings.Development.json` values exist only in Development), `UseDocker` host selection, secrets present as files locally (`auth/secrets.json`) but absent in the image (`.dockerignore` excludes `auth/`; deployments must supply them via env/Secrets or mounts)

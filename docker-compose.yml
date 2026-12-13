@@ -46,6 +46,9 @@ services:
       AppSettings__DbServerAddressDocker: "Host=db;Port=5432;"
       AppSettings__UseDocker: "True"
       AppSettings__UseHttpsRedirect: ${USE_HTTPS_REDIRECT:-False}
+      AppSettings__NoReplyEMailHost: ${MAIL_HOST:-smtp.1und1.de}
+      AppSettings__NoReplyEMailPort: ${MAIL_PORT:-587}
+      AppSettings__NoReplyEMailAddress: ${MAIL_ADDRESS:-noreply@shopping-now.net}
       AppSettings__NoReplyEMailPassword: ${MAIL_PASSWORD:-}
       # Only enable when a trusted reverse proxy is in front of the API;
       # otherwise clients could spoof X-Forwarded-For (rate limiting).

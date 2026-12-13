@@ -127,6 +127,17 @@ bash scripts/smoke-test.sh
 It uses an isolated Compose project on port `15678`, then removes its containers and volume. Docker
 must be running for this test.
 
+For the full live flow, including API authentication, lists, sharing, profile pictures, SQL
+persistence, Redis clients, Adminer, and container configuration, run:
+
+[source,bash]
+----
+bash scripts/e2e-docker.sh
+----
+
+It starts an isolated Compose project on free loopback ports and removes it, including the database
+volume, afterwards.
+
 === Verify and troubleshoot
 
 [source,bash]
