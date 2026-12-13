@@ -82,9 +82,10 @@ minutes on a first deployment.
 
 ## Caveats
 
-- **Plain `kubectl apply -f k8s/` is not a complete deployment:** the API Deployment references the
-  `ghcr-secret` pull secret and the bootstrap image `ghcr.io/danielroth1/shoppinglist-api:latest`.
-  Use `scripts/deploy.sh` (it creates the pull secret and points the Deployment at the image it built).
+- **Plain `kubectl apply -f k8s/` is not a complete deployment:** the API Deployment carries the
+  non-pullable placeholder `example.invalid/shoppinglist-api:latest` and references the `ghcr-secret`
+  pull secret. Use `scripts/deploy.sh`; it creates the pull secret and renders the exact image it
+  built into the manifests before applying them.
 - **Changing `DB_PASSWORD` does not rotate the database password:** PostgreSQL only applies
   `POSTGRES_PASSWORD` when the data directory is first initialized. If you change `DB_PASSWORD` in
   `.env.deploy` for an existing cluster, the API will use the new password while PostgreSQL keeps the

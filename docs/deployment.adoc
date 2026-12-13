@@ -82,15 +82,17 @@ cp .env.deploy.example .env.deploy
 bash scripts/deploy.sh
 ----
 
-The script creates or updates the namespace and secrets, applies `k8s/`, waits for PostgreSQL and
-Redis, then rolls out the API. TLS terminates at the Traefik ingress. The ConfigMap enables
-forwarded headers so request rate limiting uses the real client address; keep the API behind the
-ingress (the NetworkPolicy already restricts direct access) so those headers cannot be spoofed.
+The script creates or updates the namespace and secrets, renders the built image into the `k8s/`
+manifests, applies them, waits for PostgreSQL and Redis, then rolls out the API. TLS terminates at
+the Traefik ingress. The ConfigMap enables forwarded headers so request rate limiting uses the real
+client address; keep the API behind the ingress (the NetworkPolicy already restricts direct access)
+so those headers cannot be spoofed.
 
 Prerequisites in the cluster: cert-manager with a `ClusterIssuer` named `letsencrypt-prod` (the
 Ingress references it, and the TLS Secret it provisions), Traefik as ingress class `traefik`, and a
 default StorageClass for the PostgreSQL PVC. A plain `kubectl apply -f k8s/` is not sufficient on
-its own: the API Deployment needs the `ghcr-secret` pull secret that `scripts/deploy.sh` creates.
+its own: the Deployment image is a non-pullable placeholder, and the API needs the `ghcr-secret`
+pull secret that `scripts/deploy.sh` creates.
 
 WARNING: Changing `DB_PASSWORD` in `.env.deploy` does not rotate the PostgreSQL password once the
 data directory exists (the Postgres image only applies it on first initialization). The deploy

@@ -51,7 +51,7 @@ TAG="${TAG:-latest}"
 REGISTRY_HOST="${REGISTRY%%/*}"
 
 # build-push.sh runs as a child process and must use the same registry/tag that
-# this script later passes to `kubectl set image`.
+# this script later renders into the Deployment manifest.
 export REGISTRY TAG YOURUSER
 
 KUBECONFIG="${KUBECONFIG:-$HOME/.kube/k3s-erp.yaml}"
@@ -151,11 +151,19 @@ echo "  ✓ Application secret ready"
 # ── Apply Kubernetes manifests ────────────────────────────────────────────
 echo ""
 echo "▶ Applying manifests..."
-kubectl apply -f "$REPO_ROOT/k8s/"
-
-# The manifest carries a bootstrap image so it is valid on its own. Point the
-# Deployment at the exact registry/tag that was just built.
-kubectl set image deployment/"$PROJECT" app="${IMAGE}:${TAG}" -n "$PROJECT"
+# Render the image into a temporary copy before applying. Applying the raw
+# manifest first would briefly roll out the non-pullable placeholder image.
+RENDERED="$(mktemp -d)"
+trap 'rm -rf "$RENDERED"' EXIT
+cp "$REPO_ROOT"/k8s/*.yaml "$RENDERED"/
+sed "s|example.invalid/shoppinglist-api:latest|${IMAGE}:${TAG}|" \
+  "$RENDERED/deployment.yaml" > "$RENDERED/deployment.yaml.tmp"
+mv "$RENDERED/deployment.yaml.tmp" "$RENDERED/deployment.yaml"
+if ! grep -Fq "image: ${IMAGE}:${TAG}" "$RENDERED/deployment.yaml"; then
+  echo "ERROR: failed to render image ${IMAGE}:${TAG} into k8s/deployment.yaml" >&2
+  exit 1
+fi
+kubectl apply -f "$RENDERED"
 
 # ── Wait for PostgreSQL and Redis ──────────────────────────────────
 echo ""

@@ -36,12 +36,11 @@ spec:
             - until nc -z redis 6379; do echo "Waiting for Redis..."; sleep 3; done
       containers:
         - name: app
-          # Bootstrap image for a plain `kubectl apply`. scripts/deploy.sh
-          # overrides it with the exact registry/tag that it builds and pushes.
-          # NOTE: applying this manifest on its own also requires the
-          # ghcr-secret pull secret above (scripts/deploy.sh creates it before
-          # applying the manifests) and pull access to this image.
-          image: ghcr.io/danielroth1/shoppinglist-api:latest
+          # Intentionally non-pullable placeholder. scripts/deploy.sh renders
+          # the exact registry/tag it just built into a temporary copy of this
+          # manifest before applying it, so a plain `kubectl apply` fails closed
+          # instead of briefly running an unrelated image.
+          image: example.invalid/shoppinglist-api:latest
           imagePullPolicy: Always
           ports:
             - name: http

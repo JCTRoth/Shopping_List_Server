@@ -192,6 +192,16 @@ if created_keys != consumed_keys:
         f"keys consumed by the manifests {sorted(consumed_keys)}"
     )
 
+# Deployment image must be rendered before apply; the raw manifest must not be
+# pullable and the deploy script must not rely on a separate `kubectl set image`.
+deployment_yaml = Path("k8s/deployment.yaml").read_text(encoding="utf-8")
+if "image: example.invalid/shoppinglist-api:latest" not in deployment_yaml:
+    fail("k8s/deployment.yaml must use the non-pullable image placeholder")
+if "example.invalid/shoppinglist-api:latest" not in deploy_sh:
+    fail("scripts/deploy.sh must render the image placeholder before applying")
+if "kubectl set image" in deploy_sh:
+    fail("scripts/deploy.sh must render the built image instead of applying the placeholder first")
+
 # Database name/user: ConfigMap (API side) must match the PostgreSQL container env.
 postgres = deployments.get("shoppinglist-api-postgres")
 if configmap and postgres:
