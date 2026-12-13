@@ -85,7 +85,7 @@ read_secret() {
 
 EXISTING_JWT_SECRET="$(read_secret AppSettings__Secret)"
 if [ -n "$JWT_SECRET" ] && [ -n "$EXISTING_JWT_SECRET" ] && [ "$JWT_SECRET" != "$EXISTING_JWT_SECRET" ]; then
-  echo "WARNING: JWT_SECRET in .env.deploy differs from the existing cluster secret. Running pods keep the old key until they restart (kubectl rollout restart deployment/$PROJECT)."
+  echo "WARNING: JWT_SECRET in .env.deploy differs from the existing cluster secret. The API will be restarted to apply it; all previously issued JWT tokens will become invalid."
 fi
 JWT_SECRET="${JWT_SECRET:-$EXISTING_JWT_SECRET}"
 if [ -z "$JWT_SECRET" ]; then
@@ -106,6 +106,24 @@ if [ -z "$DB_PASSWORD" ]; then
 fi
 
 MAIL_PASSWORD="${MAIL_PASSWORD:-$(read_secret AppSettings__NoReplyEMailPassword)}"
+
+# A Deployment only rolls when its pod template changes. ConfigMap/Secret
+# content does not affect the template, so record a checksum of the effective
+# configuration and restart when it differs from the previous deploy.
+CONFIG_CHECKSUM="$(
+  {
+    cat "$REPO_ROOT/k8s/configmap.yaml"
+    printf '%s\n' "$JWT_SECRET" "$DB_PASSWORD" "$MAIL_PASSWORD"
+  } | openssl dgst -sha256 | awk '{print $NF}'
+)"
+PREVIOUS_CONFIG_CHECKSUM="$(
+  kubectl get deployment "$PROJECT" -n "$PROJECT" \
+    -o go-template='{{ index .metadata.annotations "shoppinglist.io/config-checksum" }}' \
+    2>/dev/null || true
+)"
+if [ "$PREVIOUS_CONFIG_CHECKSUM" = "<no value>" ]; then
+  PREVIOUS_CONFIG_CHECKSUM=""
+fi
 
 echo "▶ Creating/updating application secret..."
 kubectl create secret generic shoppinglist-api-secrets \
@@ -134,13 +152,15 @@ echo ""
 echo "▶ Waiting for Redis..."
 kubectl rollout status deployment/shoppinglist-api-redis -n "$PROJECT" --timeout=300s
 
-# "latest" is mutable, so an unchanged pod template does not pull the new
-# image. Other tags already trigger a rollout through `kubectl set image`.
-if [ "$TAG" = "latest" ]; then
+# "latest" is mutable, so an unchanged image string does not pull the new
+# image. ConfigMap/Secret changes also leave the pod template unchanged.
+if [ "$TAG" = "latest" ] || [ "$CONFIG_CHECKSUM" != "$PREVIOUS_CONFIG_CHECKSUM" ]; then
   echo ""
-  echo "▶ Restarting API to pull ${TAG}..."
+  echo "▶ Restarting API to apply image/config changes..."
   kubectl rollout restart deployment/"$PROJECT" -n "$PROJECT"
 fi
+kubectl annotate deployment/"$PROJECT" -n "$PROJECT" \
+  shoppinglist.io/config-checksum="$CONFIG_CHECKSUM" --overwrite >/dev/null
 
 echo "▶ Waiting for deployment..."
 kubectl rollout status deployment/"$PROJECT" -n "$PROJECT" --timeout=300s
