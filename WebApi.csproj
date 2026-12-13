@@ -52,6 +52,13 @@
        or copied into the Docker image. -->
 
   <ItemGroup>
+    <!-- appsettings.json supplies deployment defaults (SMTP, database, hosting)
+         that are not necessarily injected as environment variables. It must be
+         part of the published image; the Development override stays local. -->
+    <Content Include="appsettings.json">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
     <Content Include="wwwroot\**\*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>

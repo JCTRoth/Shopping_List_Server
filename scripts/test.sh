@@ -14,6 +14,19 @@ dotnet build WebApi.sln -c Release --no-restore
 dotnet test WebApi.sln -c Release --no-build --logger "console;verbosity=minimal"
 
 echo
+echo "== Publish output =="
+PUBLISH_DIR="$(mktemp -d)"
+trap 'rm -rf "$PUBLISH_DIR"' EXIT
+dotnet publish WebApi.csproj -c Release --no-build --no-restore -o "$PUBLISH_DIR" >/dev/null
+for publish_file in appsettings.json; do
+  if [ ! -f "$PUBLISH_DIR/$publish_file" ]; then
+    echo "  ERROR: publish output is missing $publish_file" >&2
+    exit 1
+  fi
+done
+echo "  ✓ Published app contains appsettings.json"
+
+echo
 echo "== Docker Compose configuration =="
 if command -v docker >/dev/null 2>&1; then
   export DB_NAME="${DB_NAME:-shoppinglistserver}"
