@@ -147,8 +147,9 @@ checks, verifies the NetworkPolicy, and deletes the namespace:
 bash scripts/e2e-k3s.sh
 ----
 
-The shared k3s daemon is not stopped. Ingress/TLS is validated with a server-side dry run instead of
-requesting a certificate for a temporary host.
+The shared k3s daemon is not stopped. Ingress routing and the HTTP-to-HTTPS redirect are tested live
+through a temporary `.invalid` host and Traefik's default certificate; cert-manager/TLS provisioning
+for the real host is validated with a server-side dry run instead of requesting a certificate.
 
 Run both high-level suites sequentially with:
 

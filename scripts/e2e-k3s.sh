@@ -31,6 +31,10 @@ if ! command -v jq >/dev/null 2>&1; then
   echo "jq is required for the k3s end-to-end test" >&2
   exit 1
 fi
+if ! python3 -c 'import yaml' >/dev/null 2>&1; then
+  echo "PyYAML is required for the k3s end-to-end test" >&2
+  exit 1
+fi
 K3S_STARTED_BY_TEST=0
 stop_k3s_if_started() {
   if [ "$K3S_STARTED_BY_TEST" -eq 1 ] && [ -n "${E2E_K3S_STOP_CMD:-}" ]; then
@@ -52,9 +56,12 @@ if ! kubectl cluster-info >/dev/null 2>&1; then
 fi
 
 NS="shoppinglist-e2e-$(date +%s)-$$"
+SECURE_HOST="${NS}-secure.invalid"
+REDIRECT_HOST="${NS}-redirect.invalid"
 TMP_DIR="$(mktemp -d)"
 PROBE_NS=""
 PORT_FORWARD_PID=""
+TRAEFIK_PORT_FORWARD_PID=""
 IMAGE="${E2E_K3S_IMAGE:-}"
 
 # Load deploy credentials for the optional image build, while letting explicit
@@ -87,6 +94,10 @@ cleanup() {
   if [ -n "$PORT_FORWARD_PID" ]; then
     kill "$PORT_FORWARD_PID" >/dev/null 2>&1 || true
     wait "$PORT_FORWARD_PID" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$TRAEFIK_PORT_FORWARD_PID" ]; then
+    kill "$TRAEFIK_PORT_FORWARD_PID" >/dev/null 2>&1 || true
+    wait "$TRAEFIK_PORT_FORWARD_PID" >/dev/null 2>&1 || true
   fi
   kubectl delete namespace "$NS" --ignore-not-found --wait=true --timeout=180s >/dev/null 2>&1 || true
   if [ -n "$PROBE_NS" ]; then
@@ -162,16 +173,55 @@ kubectl create secret generic shoppinglist-api-secrets -n "$NS" \
   --from-literal=AppSettings__NoReplyEMailPassword="" >/dev/null
 
 echo "▶ Rendering manifests for the isolated namespace"
-# Ingress is deliberately not applied live: it would ask cert-manager for a
-# certificate for a test host. The full manifests, including Ingress and TLS,
-# were validated by the server dry run above.
 for src in "$REPO_ROOT"/k8s/*.yaml; do
   base="$(basename "$src")"
   case "$base" in
-    namespace.yaml|ingress.yaml) continue ;;
+    namespace.yaml) continue ;;
   esac
   sed "s/namespace: shoppinglist-api/namespace: $NS/g" "$src" > "$TMP_DIR/$base"
 done
+# Test the Ingress and redirect middleware live, but with temporary .invalid
+# hosts, no cert-manager annotation, and no TLS spec so no certificate is
+# requested. One host routes directly for the HTTPS probe (Traefik's default
+# certificate); the second carries the HTTP-to-HTTPS middleware.
+python3 - "$TMP_DIR/ingress.yaml" "$TMP_DIR/ingress-redirect.yaml" \
+  "$SECURE_HOST" "$REDIRECT_HOST" "$NS" <<'PY'
+import pathlib
+import sys
+import yaml
+
+secure_path = pathlib.Path(sys.argv[1])
+redirect_path = pathlib.Path(sys.argv[2])
+secure_host = sys.argv[3]
+redirect_host = sys.argv[4]
+namespace = sys.argv[5]
+base = yaml.safe_load(secure_path.read_text())
+
+def prepare(doc, name, host, middleware):
+    doc["metadata"]["name"] = name
+    doc["metadata"]["namespace"] = namespace
+    annotations = doc["metadata"].setdefault("annotations", {})
+    annotations.pop("cert-manager.io/cluster-issuer", None)
+    annotations.pop("traefik.ingress.kubernetes.io/router.middlewares", None)
+    if middleware:
+        annotations["traefik.ingress.kubernetes.io/router.middlewares"] = middleware
+    doc["spec"].pop("tls", None)
+    for rule in doc["spec"]["rules"]:
+        rule["host"] = host
+
+secure = yaml.safe_load(yaml.safe_dump(base))
+prepare(secure, "shoppinglist-api-secure", secure_host, None)
+secure_path.write_text(yaml.safe_dump(secure))
+
+redirect = yaml.safe_load(yaml.safe_dump(base))
+prepare(
+    redirect,
+    "shoppinglist-api-redirect",
+    redirect_host,
+    f"{namespace}-redirect-https@kubernetescrd",
+)
+redirect_path.write_text(yaml.safe_dump(redirect))
+PY
 sed "s|example.invalid/shoppinglist-api:latest|$IMAGE|" \
   "$TMP_DIR/deployment.yaml" > "$TMP_DIR/deployment.yaml.tmp"
 mv "$TMP_DIR/deployment.yaml.tmp" "$TMP_DIR/deployment.yaml"
@@ -210,6 +260,83 @@ echo "  ✓ API receives the expected runtime configuration"
 endpoints="$(kubectl get endpoints shoppinglist-api-service -n "$NS" -o jsonpath='{.subsets[*].addresses[*].ip}')"
 [ -n "$endpoints" ]
 echo "  ✓ API Service has ready endpoints"
+
+echo "▶ Testing Ingress and HTTPS redirect through Traefik"
+read -r TRAEFIK_HTTP_PORT TRAEFIK_HTTPS_PORT <<< "$(python3 - <<'PY'
+import socket
+sockets = []
+ports = []
+try:
+    for _ in range(2):
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        sockets.append(sock)
+        ports.append(sock.getsockname()[1])
+finally:
+    for sock in sockets:
+        sock.close()
+print(*ports)
+PY
+)"
+kubectl -n kube-system port-forward service/traefik \
+  "$TRAEFIK_HTTP_PORT:80" "$TRAEFIK_HTTPS_PORT:443" \
+  >"$TMP_DIR/traefik-port-forward.log" 2>&1 &
+TRAEFIK_PORT_FORWARD_PID=$!
+traefik_ready=0
+for _ in $(seq 1 60); do
+  if curl -sS -o /dev/null --max-time 2 \
+      -H "Host: $REDIRECT_HOST" "http://127.0.0.1:${TRAEFIK_HTTP_PORT}/users/test" 2>/dev/null; then
+    traefik_ready=1
+    break
+  fi
+  sleep 1
+done
+if [ "$traefik_ready" -ne 1 ]; then
+  cat "$TMP_DIR/traefik-port-forward.log" >&2 || true
+  echo "Traefik port-forward did not become ready" >&2
+  exit 1
+fi
+redirect_ready=0
+for _ in $(seq 1 30); do
+  http_headers="$(curl -sSI --max-time 5 -H "Host: $REDIRECT_HOST" \
+    "http://127.0.0.1:${TRAEFIK_HTTP_PORT}/users/test" || true)"
+  if echo "$http_headers" | head -n 1 | grep -Eq '^HTTP/[0-9.]+ (301|308)' \
+      && echo "$http_headers" | grep -qi "^location: https://${REDIRECT_HOST}/users/test"; then
+    redirect_ready=1
+    break
+  fi
+  sleep 1
+done
+if [ "$redirect_ready" -ne 1 ]; then
+  echo "  ✗ FAILED: HTTP did not redirect to https://${REDIRECT_HOST}/users/test" >&2
+  echo "  Last response headers:" >&2
+  printf '%s\n' "$http_headers" >&2
+  kubectl get ingress -n "$NS" -o yaml >&2 || true
+  cat "$TMP_DIR/traefik-port-forward.log" >&2 || true
+  exit 1
+fi
+echo "  ✓ HTTP is redirected to HTTPS by the Traefik middleware"
+https_ready=0
+for _ in $(seq 1 30); do
+  https_status="$(curl -skSI -o /dev/null -w '%{http_code}' --max-time 5 \
+    --resolve "${SECURE_HOST}:${TRAEFIK_HTTPS_PORT}:127.0.0.1" \
+    "https://${SECURE_HOST}:${TRAEFIK_HTTPS_PORT}/users/test" || true)"
+  if [ "$https_status" = "200" ]; then
+    https_ready=1
+    break
+  fi
+  sleep 1
+done
+if [ "$https_ready" -ne 1 ]; then
+  echo "  ✗ FAILED: HTTPS Ingress did not return 200 (last status ${https_status:-none})" >&2
+  kubectl get ingress -n "$NS" -o yaml >&2 || true
+  cat "$TMP_DIR/traefik-port-forward.log" >&2 || true
+  exit 1
+fi
+echo "  ✓ HTTPS Ingress routes to the test API through Traefik"
+kill "$TRAEFIK_PORT_FORWARD_PID" >/dev/null 2>&1 || true
+wait "$TRAEFIK_PORT_FORWARD_PID" >/dev/null 2>&1 || true
+TRAEFIK_PORT_FORWARD_PID=""
 
 echo "▶ Opening a port-forward to the API Service"
 PF_PORT="$(python3 - <<'PY'
