@@ -148,7 +148,9 @@ Both suites always start and tear down their own application stack. The host Doc
 shared k3s cluster are not stopped automatically. For a dedicated test host, opt into daemon
 lifecycle with `E2E_DOCKER_START_CMD`/`E2E_DOCKER_STOP_CMD` and
 `E2E_K3S_START_CMD`/`E2E_K3S_STOP_CMD`; stop commands run only when the corresponding start command
-was actually used.
+was actually used. If `e2e-all.sh` is used with `E2E_DOCKER_STOP_CMD`, set `E2E_K3S_IMAGE` to an
+already-pushed image as well, because the k3s suite's default path needs Docker to build and push its
+`e2e` image after the Docker suite finishes.
 
 * The test host replaces e-mail verification, password reset, social authentication, push
   notifications, and the hub services with fakes (`tests/ShoppingListServer.Tests/Support/TestDoubles.cs`).
