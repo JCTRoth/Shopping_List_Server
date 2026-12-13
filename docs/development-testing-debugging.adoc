@@ -208,7 +208,7 @@ Bypass the Ingress to isolate the app from TLS/ingress problems:
 [source,bash]
 ----
 kubectl port-forward svc/shoppinglist-api-service -n shoppinglist-api 5678:80
-curl -i http://localhost:5678/users/test
+curl -I http://localhost:5678/users/test
 ----
 
 Dependencies can be probed directly from their pods:
