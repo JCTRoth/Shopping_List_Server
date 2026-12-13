@@ -150,6 +150,8 @@ bash scripts/e2e-k3s.sh
 The shared k3s daemon is not stopped. Ingress routing and the HTTP-to-HTTPS redirect are tested live
 through a temporary `.invalid` host and Traefik's default certificate; cert-manager/TLS provisioning
 for the real host is validated with a server-side dry run instead of requesting a certificate.
+When `E2E_K3S_IMAGE` is set and neither an existing pull secret nor registry credentials are
+available, the image is pulled without a pull secret, so it must be publicly pullable.
 
 Run both high-level suites sequentially with:
 

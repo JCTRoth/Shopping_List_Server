@@ -13,8 +13,9 @@ set -euo pipefail
 # <REGISTRY>/shoppinglist-api:e2e (or E2E_K3S_TAG), using the same
 # YOURUSER/GHCR_TOKEN credentials as scripts/deploy.sh. Set E2E_K3S_IMAGE to
 # use an already-pushed image instead. It copies the production ghcr-secret for
-# pulling; if that namespace does not exist it creates one from the supplied
-# credentials.
+# pulling, or creates one from the supplied credentials; with E2E_K3S_IMAGE and
+# neither available it runs without a pull secret, so the image must be
+# publicly pullable.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -139,11 +140,9 @@ echo "▶ k3s E2E namespace: $NS"
 echo "  Image:  $IMAGE"
 echo "  Kube:   $KUBECONFIG"
 
-echo "▶ Checking the canonical manifests (including Ingress/TLS) with a server dry run"
-kubectl apply --dry-run=server -f "$REPO_ROOT/k8s/" >/dev/null
-
 echo "▶ Creating the isolated namespace and secrets"
 kubectl create namespace "$NS" >/dev/null
+PULL_SECRET_READY=0
 if kubectl get secret ghcr-secret -n shoppinglist-api >/dev/null 2>&1; then
   # The image may be private. Copy the existing pull secret without printing it.
   kubectl get secret ghcr-secret -n shoppinglist-api -o json \
@@ -155,15 +154,17 @@ if kubectl get secret ghcr-secret -n shoppinglist-api >/dev/null 2>&1; then
         | del(.metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"])
       ' \
     | kubectl apply -f - >/dev/null
-else
-  : "${GHCR_TOKEN:?No ghcr-secret to copy and GHCR_TOKEN is not set}"
-  : "${YOURUSER:?No ghcr-secret to copy and YOURUSER is not set}"
+  PULL_SECRET_READY=1
+elif [ -n "${GHCR_TOKEN:-}" ] && [ -n "${YOURUSER:-}" ]; then
   registry_host="${REGISTRY:-${IMAGE%%/*}}"
   registry_host="${registry_host%%/*}"
   kubectl create secret docker-registry ghcr-secret -n "$NS" \
     --docker-server="$registry_host" \
     --docker-username="$YOURUSER" \
     --docker-password="$GHCR_TOKEN" >/dev/null
+  PULL_SECRET_READY=1
+else
+  echo "  ! No ghcr-secret or registry credentials; assuming $IMAGE is publicly pullable"
 fi
 JWT_SECRET="$(openssl rand -base64 48 | tr -d '\n')"
 DB_PASSWORD="$(openssl rand -hex 24)"
@@ -180,6 +181,24 @@ for src in "$REPO_ROOT"/k8s/*.yaml; do
   esac
   sed "s/namespace: shoppinglist-api/namespace: $NS/g" "$src" > "$TMP_DIR/$base"
 done
+if [ "$PULL_SECRET_READY" -eq 0 ]; then
+  # The Deployment references ghcr-secret; drop that reference when the image
+  # is expected to be public and no pull secret exists.
+  python3 - "$TMP_DIR/deployment.yaml" <<'PY'
+import pathlib
+import sys
+import yaml
+
+path = pathlib.Path(sys.argv[1])
+deployment = yaml.safe_load(path.read_text())
+deployment["spec"]["template"]["spec"].pop("imagePullSecrets", None)
+path.write_text(yaml.safe_dump(deployment))
+PY
+fi
+
+echo "▶ Checking the canonical manifests (including Ingress/TLS) with a server dry run"
+kubectl apply --dry-run=server -f "$TMP_DIR" >/dev/null
+
 # Test the Ingress and redirect middleware live, but with temporary .invalid
 # hosts, no cert-manager annotation, and no TLS spec so no certificate is
 # requested. One host routes directly for the HTTPS probe (Traefik's default

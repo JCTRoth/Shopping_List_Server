@@ -142,7 +142,9 @@ databases, and take minutes. Use them when changing the Dockerfile, Compose/Kube
 configuration keys, migrations, or deployment scripts. The k3s suite requires `kubectl`, `jq`, and
 `openssl`; unless `E2E_K3S_IMAGE` is supplied it also requires Docker and the same
 `YOURUSER`/`GHCR_TOKEN` credentials as `scripts/deploy.sh`, because it pushes a dedicated `e2e`
-image tag (left in the registry for reuse; set `E2E_K3S_IMAGE` to skip the push).
+image tag (left in the registry for reuse; set `E2E_K3S_IMAGE` to skip the push). With
+`E2E_K3S_IMAGE` and neither an existing `ghcr-secret` nor credentials, the suite runs without a
+pull secret, so that image must be publicly pullable.
 
 Both suites always start and tear down their own application stack. The host Docker daemon and the
 shared k3s cluster are not stopped automatically. For a dedicated test host, opt into daemon
