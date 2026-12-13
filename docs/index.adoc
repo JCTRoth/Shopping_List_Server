@@ -28,6 +28,9 @@ The Shopping List Server documentation is organized across the following files:
 
 | link:deployment.adoc[Deployment Guide]
 | Docker and Kubernetes deployment instructions, architecture, and operational guidance.
+
+| link:development-testing-debugging.adoc[Development, Testing, and Debugging]
+| How to run the server locally (host source, Compose stack, hot-reload container), run the test suites and validation gate, and debug setup problems in Compose and Kubernetes.
 |===
 
 == Quick Navigation
@@ -51,3 +54,4 @@ The Shopping List Server documentation is organized across the following files:
 * **Tests and validation** → link:deployment.adoc#_validate_before_deploying[Validate before deploying]
 * **SignalR scaling** → link:deployment.adoc#_kubernetes[Kubernetes]
 * **Deployment secrets** → link:deployment.adoc#_deploy[Deploy]
+* **Develop/test/debug locally** → link:development-testing-debugging.adoc[Development, Testing, and Debugging]

@@ -1,0 +1,242 @@
+= Development, Testing, and Debugging the Setup
+:toc: left
+:toclevels: 4
+:sectnums:
+:icons: font
+:source-highlighter: highlight.js
+
+== Purpose
+
+This page collects the day-to-day workflows for this repository: how to run the server for
+development, how to test code and deployment changes, and how to debug setup problems in Docker
+Compose and Kubernetes. It complements the link:deployment.adoc[Deployment Guide] (operations) and
+link:software-structure.adoc[Software Structure] (architecture and test harness).
+
+There are three run loops; pick by what you need to prove:
+
+[cols="1,2,3", options="header"]
+|===
+| Loop | Use it for | Breakpoints
+| A. Host source + Compose databases | Fastest code loop; real PostgreSQL/Redis | Yes (F5 / attach)
+| B. Full Compose stack | Verifying the shipped Dockerfile, entrypoint, and env wiring | No
+| C. Hot-reload Compose override | Editing code while the container restarts it (`dotnet watch`) | No
+|===
+
+'''
+
+== Prerequisites
+
+* **.NET 11 SDK** — for building, running from source, and the tests.
+* **Docker** with the Compose plugin — for PostgreSQL, Redis, Adminer, and container runs.
+  The `buildx` plugin is additionally required for the linux/amd64 image build used by
+  `scripts/build-push.sh`.
+* **`kubectl`** — only for Kubernetes work; default kubeconfig is `~/.kube/k3s-erp.yaml`.
+* **`openssl`** — used by `scripts/deploy.sh` to generate/reuse deployment secrets.
+* **Python 3 with PyYAML** — required by `scripts/test.sh` for the JSON/Kubernetes checks.
+
+Ports at a glance (the single most common source of "connection refused" confusion):
+
+[cols="1,2,3", options="header"]
+|===
+| What | Port | Notes
+
+| API from source on the host | `5677` | Set in `Program.cs` (`UseUrls`); `--no-launch-profile` keeps it (profiles would use 5000/5001)
+| API in a container | `5678` | Set by the Dockerfile entrypoint (`--urls`); overrides `ASPNETCORE_URLS` and `UseUrls`
+| API via Compose | `API_PORT` (default `5678`) → container `5678` | Published on all interfaces, unlike the loopback-only services below
+| PostgreSQL | `DB_PORT` (default `5432`, loopback only) → `5432` | Host-source runs connect to `localhost:5432` from `appsettings.Development.json`
+| Redis | `REDIS_PORT` (default `6379`, loopback only) → `6379` | SignalR backplane; a single local instance also works without it
+| Adminer | `ADMINER_PORT` (default `8080`, loopback only) → `8080` | Sign in with server `db`, user `shoppinglist`, password from `DB_PASSWORD`
+| Smoke test (isolated) | `15678` / `15432` / `16379` / `18080` | API/DB/Redis/Adminer host ports used by `scripts/smoke-test.sh`
+| Kubernetes API | Service `80` → target `5678`, Ingress TLS `443` | See the port-forward debug tip in section 4
+|===
+
+'''
+
+== Develop
+
+=== Loop A: host source + Compose databases (default)
+
+[source,bash]
+----
+cp .env.example .env
+docker compose up -d --no-deps db redis adminer
+ASPNETCORE_ENVIRONMENT=Development dotnet run --project WebApi.csproj --no-launch-profile
+curl -i http://localhost:5677/users/test
+----
+
+* The `.env.example` values are development-only and intentionally match
+  `appsettings.Development.json` (database password and JWT secret). `.env` is loaded by Compose
+  only — `dotnet run` does **not** read it, which is why the development settings come from
+  `appsettings.Development.json`.
+* The `ASPNETCORE_ENVIRONMENT=Development` prefix is not optional: without it the app runs as
+  Production, loads the placeholder secret from `appsettings.json`, and refuses to start.
+* `--no-launch-profile` keeps the `Program.cs` URL (`5677`) instead of the `launchSettings.json`
+  profiles (5000/5001, with a browser launch).
+* On startup the app applies EF Core migrations, so the schema is brought up to date automatically.
+* Swagger UI: `http://localhost:5677/swagger`. SignalR hub: `http://localhost:5677/shoppingserver/update`.
+* No Docker database? Set `UseSQLite: true` in configuration and relational data goes to a local
+  SQLite file instead (this is what the tests use, with a per-run temp database).
+
+VS Code equivalents (`.vscode/tasks.json` / `.vscode/launch.json`):
+
+[cols="1,3", options="header"]
+|===
+| Task / configuration | What it does
+
+| Task **local: start** | Starts `db`/`redis`/`adminer` in Compose, then runs the API from source on 5677 with `ASPNETCORE_ENVIRONMENT=Development`
+| Task **database: start dependencies** | Only the Compose dependencies (with the dev `DB_PASSWORD`/`JWT_SECRET` passed explicitly)
+| F5 **.NET Launch (local)** | Builds (`debug: build` pre-launch task) and launches `bin/Debug/net11.0/ShoppingListServer.dll` with breakpoints. It does **not** start PostgreSQL/Redis — run the dependencies first
+| **.NET Core Attach** | Attaches the debugger to an already-running `dotnet` process (pick the process)
+|===
+
+=== Loop B: full Compose stack
+
+[source,bash]
+----
+docker compose up --build -d
+curl -i http://localhost:5678/users/test
+docker compose logs -f shoppinglistserver
+docker compose down        # add -v to also delete the database volume
+----
+
+This loop exercises the canonical container path: multi-stage Dockerfile, entrypoint port, and the
+environment variables from `.env`. Use it whenever you change the Dockerfile, Compose files, or
+configuration keys.
+
+=== Loop C: hot-reload container
+
+[source,bash]
+----
+docker compose -f docker-compose.yml -f docker-compose.debug.yml up --build
+----
+
+Runs the API with `dotnet watch` from the SDK image, with the repository bind-mounted at `/app`
+(API on host port 5678 by default). Editing source restarts the app inside the container. There
+are no breakpoints in this loop — use Loop A for debugging code, and this loop for verifying
+container/env behaviour with live code changes. Note the bind mount also exposes the host `auth/`
+folder (including local secret files) inside the container, and build artifacts written by the
+container appear in the working tree.
+
+'''
+
+== Test
+
+[cols="1,2,3", options="header"]
+|===
+| What | Command | Notes
+
+| All integration tests | `dotnet test tests/ShoppingListServer.Tests/ShoppingListServer.Tests.csproj` | 39 tests against the real app composition; SQLite temp database, email/social/push/hub services replaced by fakes (see the caveat below)
+| One test class | `dotnet test tests/ShoppingListServer.Tests/ShoppingListServer.Tests.csproj --filter "FullyQualifiedName~LiveApiTests"` | Classes: `UsersApiTests`, `ShoppingApiTests`, `ShoppingListPersistenceTests`, `VerificationAndResetApiTests`, `ExternalInputTests`, `OpenApiTests` (Swagger document + complete route inventory), `LiveApiTests` (real Kestrel socket on an ephemeral port)
+| Full validation gate | `bash scripts/test.sh` (VS Code task **test**) | Release build + all tests + Compose config (base and debug) + Kubernetes checks (references, Secret-key parity between `scripts/deploy.sh` and the manifests, ConfigMap↔Postgres DB name/user parity, port consistency Dockerfile↔containerPort↔Service↔probes) + shell syntax + secret hygiene (`.env`/`.env.deploy` ignored and untracked, Docker context excludes `auth/`) + retired MinIO/MySQL scan
+| Deployment smoke test | `bash scripts/smoke-test.sh` | Isolated Compose project on ports 15678/15432/16379/18080; builds the real image, waits for `GET /users/test`, verifies the `ProfilePictureData.Data` `bytea` migration and Redis `PING`, then tears down including its volume. Requires a reachable Docker daemon
+| Resolved Compose config | `DB_PASSWORD=x JWT_SECRET=<at-least-32-chars> docker compose config` | Prints the effective merged configuration (env, ports, volumes) without running anything — the fastest way to verify what a service will actually receive
+|===
+
+Caveats worth knowing:
+
+* The test host replaces e-mail verification, password reset, social authentication, push
+  notifications, and the hub services with fakes (`tests/ShoppingListServer.Tests/Support/TestDoubles.cs`).
+  Wire behaviour captured in tests can therefore differ from production on those paths.
+* SQLite in tests uses `EnsureCreated` (migrations are authored for PostgreSQL), so migration-only
+  bugs may pass the test suite and only fail in the smoke test or a real Compose/Kubernetes run.
+* `scripts/test.sh` exports dummy `DB_PASSWORD`/`JWT_SECRET` values for the Compose validation step
+  when they are unset, so `docker compose config` does not fail on the required-variable checks.
+
+'''
+
+== Debug the setup
+
+=== First: look at the resolved configuration
+
+Most setup bugs are configuration mismatches, not code bugs. Before reading logs, establish what
+the running process actually received:
+
+* **Compose:** `docker compose config` (see above) shows the final environment per service.
+* **Kubernetes:** `kubectl get configmap shoppinglist-api-config -n shoppinglist-api -o yaml`
+  shows the non-secret configuration. For Secrets, list key *names* only — do not print values.
+* **Precedence** (later wins): `appsettings.json` → `appsettings.{Environment}.json` →
+  `auth/secrets.json` (appended by `Program.cs`, optional) → environment variables
+  (`AppSettings__<Field>`, `ConnectionStrings__Redis`, `UseSQLite`, `UseFirebase`,
+  `UseForwardedHeaders`).
+* Cross-check keys against the code: `AppSettings` fields are bound from the `AppSettings` section
+  (`Models/AppSettings.cs`); feature switches are read in `Startup.cs` via
+  `Configuration.GetValue<bool>(...)` (case-insensitive), while `UseDocker` picks between
+  `DbServerAddress` and `DbServerAddressDocker`, and `UseHttpsRedirect` gates the HTTPS redirect.
+
+=== Compose debugging
+
+[source,bash]
+----
+docker compose ps                       # container state and health
+docker compose logs -f shoppinglistserver db redis
+docker compose exec db psql -U shoppinglist -d shoppinglistserver
+docker compose exec redis redis-cli ping
+curl -i http://localhost:5678/users/test   # container loop; 5677 is the host-source loop
+----
+
+=== Kubernetes debugging
+
+[source,bash]
+----
+export KUBECONFIG=~/.kube/k3s-erp.yaml
+kubectl get pods,ingress,svc,certificate -n shoppinglist-api -o wide
+kubectl describe pod -n shoppinglist-api <pod>              # events: image pulls, probes, init containers
+kubectl logs -n shoppinglist-api deploy/shoppinglist-api
+kubectl logs -n shoppinglist-api deploy/shoppinglist-api --previous   # after a CrashLoopBackOff
+kubectl rollout status deployment/shoppinglist-api -n shoppinglist-api
+kubectl rollout history deployment/shoppinglist-api -n shoppinglist-api
+----
+
+Bypass the Ingress to isolate the app from TLS/ingress problems:
+
+[source,bash]
+----
+kubectl port-forward svc/shoppinglist-api-service -n shoppinglist-api 5678:80
+curl -i http://localhost:5678/users/test
+----
+
+Dependencies can be probed directly from their pods:
+
+[source,bash]
+----
+kubectl exec -n shoppinglist-api deploy/shoppinglist-api-postgres -- \
+  psql -U shoppinglist -d shoppinglistserver
+kubectl exec -n shoppinglist-api deploy/shoppinglist-api-redis -- redis-cli ping
+----
+
+=== Symptom map
+
+[cols="1,3", options="header"]
+|===
+| Symptom | Check first
+
+| `ImagePullBackOff` / `ErrImagePull` | The `ghcr-secret` pull secret exists (only `scripts/deploy.sh` creates it — a plain `kubectl apply -f k8s/` does not), the bootstrap image `ghcr.io/danielroth1/shoppinglist-api:latest` is pullable with it, and the GHCR token has package read permission. `kubectl describe pod` names the failing image/secret
+| `CrashLoopBackOff` at startup | Previous-container logs. Usual causes: JWT secret is a placeholder or shorter than 32 bytes (`ValidateJwtSecret` in `Startup.cs`); database authentication failure (wrong `DB_PASSWORD` — including the rotation trap: after changing the Secret, an already-initialized PostgreSQL data directory keeps the old password, see the Deployment Guide); connection string pointing at the wrong host (`UseDocker` selects `DbServerAddressDocker`: `db` in Compose, `shoppinglist-api-postgres` in Kubernetes)
+| Pod stuck in `Init:0/1` | The API init containers wait with `nc -z` for PostgreSQL (5432) and Redis (6379) Services. Check those Deployments' readiness (`kubectl get pods`, their logs) and the Service names in `k8s/configmap.yaml`
+| Pod running but never ready | The startup probe allows ~3 minutes (migrations run at startup); afterwards readiness/liveness are TCP checks on 5678. If the entrypoint port and probe/container ports diverge, the pod never becomes ready — `scripts/test.sh` now checks this consistency
+| OK via `kubectl port-forward`, 404/failing via `https://api.shopping-now.net` | Ingress layer, not the app: cert-manager `letsencrypt-prod` ClusterIssuer and the resulting TLS Secret, Traefik ingress class, DNS `A` record for `api.shopping-now.net`
+| Connection refused locally | Wrong loop/port: host source = 5677, container/Compose = 5678 (entrypoint `--urls` wins over `ASPNETCORE_URLS` and `UseUrls`). Also check `docker compose ps` — the API publishes on all interfaces, the databases on loopback only
+| SignalR events not reaching clients on other replicas | Redis backplane not configured (`ConnectionStrings__Redis` empty ⇒ each replica only reaches its own clients). A single replica works without Redis; multi-replica Kubernetes requires it. Events are also never replayed — a reconnected client must re-sync over REST
+| Rate limiting behaves per-proxy instead of per-client | `UseForwardedHeaders` is enabled in Kubernetes but disabled by default in Compose (set `USE_FORWARDED_HEADERS=True` in `.env` only behind a trusted proxy)
+| Works from source, fails in container (or vice versa) | Diff the resolved configuration (above). Frequent causes: `ASPNETCORE_ENVIRONMENT` (the `appsettings.Development.json` values exist only in Development), `UseDocker` host selection, secrets present as files locally (`auth/secrets.json`) but absent in the image (`.dockerignore` excludes `auth/`; deployments must supply them via env/Secrets or mounts)
+| Database schema surprise | Adminer (Compose) or `psql` via exec. Remember: PostgreSQL runs EF migrations at startup; SQLite (tests/local option) uses `EnsureCreated`, so schema behaviour can legitimately differ between the two providers
+|===
+
+=== Debugging code vs. debugging the container
+
+* **Breakpoints** are available only in Loop A (host source): F5 with **.NET Launch (local)**, or
+  **.NET Core Attach** against a running host process. The hot-reload container (Loop C) and the
+  Kubernetes pods are log-only from the workstation (`docker compose logs` / `kubectl logs`).
+* When a bug appears only in a container, first reproduce the *configuration* difference
+  (environment, ports, mounted files) with Loop B/C logs and `docker compose config`, then move
+  the code debug session to Loop A with the same environment variables set.
+
+'''
+
+== Related documentation
+
+* link:deployment.adoc[Deployment Guide] — Compose/Kubernetes operations, validation, troubleshooting.
+* link:software-structure.adoc[Software Structure] — layers, configuration structure, and the test harness/fakes (`#_tests_structure`).
+* link:database-integration.adoc[Database Integration] — providers, migrations, and schema behaviour differences between PostgreSQL and SQLite.
+* `docs/running-locally.md` — the short local-run quickstart (kept alongside this page).
+* `HOW_TO_DEPLOY.md` — the Kubernetes deploy walkthrough, prerequisites, and caveats.
