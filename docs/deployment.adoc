@@ -138,6 +138,18 @@ bash scripts/e2e-docker.sh
 It starts an isolated Compose project on free loopback ports and removes it, including the database
 volume, afterwards.
 
+The matching full-cluster test builds/pushes a dedicated `e2e` image unless `E2E_K3S_IMAGE` is set,
+creates a temporary namespace, starts the complete stack, runs the same live API and SQL/Redis
+checks, verifies the NetworkPolicy, and deletes the namespace:
+
+[source,bash]
+----
+bash scripts/e2e-k3s.sh
+----
+
+The shared k3s daemon is not stopped. Ingress/TLS is validated with a server-side dry run instead of
+requesting a certificate for a temporary host.
+
 === Verify and troubleshoot
 
 [source,bash]

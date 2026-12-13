@@ -29,10 +29,12 @@ There are three run loops; pick by what you need to prove:
 * **.NET 11 SDK** — for building, running from source, and the tests.
 * **Docker** with the Compose plugin — for PostgreSQL, Redis, Adminer, and container runs.
   The `buildx` plugin is additionally required for the linux/amd64 image build used by
-  `scripts/build-push.sh`.
+  `scripts/build-push.sh` and the k3s E2E suite.
 * **`kubectl`** — only for Kubernetes work; default kubeconfig is `~/.kube/k3s-erp.yaml`.
-* **`openssl`** — used by `scripts/deploy.sh` to generate/reuse deployment secrets.
-* **Python 3 with PyYAML** — required by `scripts/test.sh` for the JSON/Kubernetes checks.
+* **`jq`** — required by the k3s E2E suite when copying the pull secret.
+* **`openssl`** — used by `scripts/deploy.sh` and the k3s E2E suite to generate/reuse secrets.
+* **Python 3 with PyYAML** — required by `scripts/test.sh` for the JSON/Kubernetes checks; the live
+  API flow only needs the Python standard library.
 
 Ports at a glance (the single most common source of "connection refused" confusion):
 
@@ -130,12 +132,16 @@ container appear in the working tree.
 | Full validation gate | `bash scripts/test.sh` (VS Code task **test**) | Release build + all tests + Compose config (base and debug) + Kubernetes checks (references, Secret-key parity between `scripts/deploy.sh` and the manifests, ConfigMap↔Postgres DB name/user parity, port consistency Dockerfile↔containerPort↔Service↔probes) + shell syntax + secret hygiene (`.env`/`.env.deploy` ignored and untracked, Docker context excludes `auth/`) + retired MinIO/MySQL scan
 | Deployment smoke test | `bash scripts/smoke-test.sh` | Isolated Compose project on ports 15678/15432/16379/18080; builds the real image, waits for `HEAD /users/test`, verifies the `ProfilePictureData.Data` `bytea` migration and Redis `PING`, then tears down including its volume. Requires a reachable Docker daemon
 | Full Docker E2E | `bash scripts/e2e-docker.sh` | Builds and starts an isolated API/PostgreSQL/Redis/Adminer stack on free loopback ports, runs the complete live API flow (`scripts/e2e-api-test.py`), verifies persisted SQL rows, migrations, Redis backplane clients, container config, and port isolation, then removes the project and volume. The Docker daemon itself is not stopped
+| Full k3s E2E | `bash scripts/e2e-k3s.sh` | Builds/pushes the current image as `<REGISTRY>/shoppinglist-api:e2e` by default (override with `E2E_K3S_IMAGE` or `E2E_K3S_TAG`), creates an isolated namespace, starts the complete API/PostgreSQL/Redis/Service/HPA/PDB/NetworkPolicy/Middleware stack, runs the same 71-check API flow through a port-forward, verifies SQL/Redis/resource state and cross-namespace NetworkPolicy blocking, then deletes the namespace. The shared k3s daemon is not stopped; Ingress/TLS is server-dry-run validated rather than live-applied
 | Resolved Compose config | `DB_PASSWORD=x JWT_SECRET=<at-least-32-chars> docker compose config` | Prints the effective merged configuration (env, ports, volumes) without running anything — the fastest way to verify what a service will actually receive
 |===
 
 The high-level suites are deliberately outside `scripts/test.sh`: they build images, start real
 databases, and take minutes. Use them when changing the Dockerfile, Compose/Kubernetes manifests,
-configuration keys, migrations, or deployment scripts.
+configuration keys, migrations, or deployment scripts. The k3s suite requires `kubectl`, `jq`, and
+`openssl`; unless `E2E_K3S_IMAGE` is supplied it also requires Docker and the same
+`YOURUSER`/`GHCR_TOKEN` credentials as `scripts/deploy.sh`, because it pushes a dedicated `e2e`
+image tag (left in the registry for reuse; set `E2E_K3S_IMAGE` to skip the push).
 
 * The test host replaces e-mail verification, password reset, social authentication, push
   notifications, and the hub services with fakes (`tests/ShoppingListServer.Tests/Support/TestDoubles.cs`).
