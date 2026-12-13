@@ -5,6 +5,7 @@ metadata:
   namespace: shoppinglist-api
   annotations:
     traefik.ingress.kubernetes.io/router.entrypoints: "web,websecure"
+    traefik.ingress.kubernetes.io/router.middlewares: "shoppinglist-api-redirect-https@kubernetescrd"
     cert-manager.io/cluster-issuer: "letsencrypt-prod"
 spec:
   ingressClassName: traefik

@@ -84,9 +84,9 @@ bash scripts/deploy.sh
 
 The script creates or updates the namespace and secrets, renders the built image into the `k8s/`
 manifests, applies them, waits for PostgreSQL and Redis, then rolls out the API. TLS terminates at
-the Traefik ingress. The ConfigMap enables forwarded headers so request rate limiting uses the real
-client address; keep the API behind the ingress (the NetworkPolicy already restricts direct access)
-so those headers cannot be spoofed.
+the Traefik ingress, and the `redirect-https` middleware redirects plain HTTP to HTTPS. The ConfigMap
+enables forwarded headers so request rate limiting uses the real client address; keep the API behind
+the ingress (the NetworkPolicy already restricts direct access) so those headers cannot be spoofed.
 
 Prerequisites in the cluster: cert-manager with a `ClusterIssuer` named `letsencrypt-prod` (the
 Ingress references it, and the TLS Secret it provisions), Traefik as ingress class `traefik`, and a

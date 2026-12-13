@@ -11,7 +11,8 @@ All application resources use the `shoppinglist-api` namespace:
 |---|---|---|
 | Deployment | `shoppinglist-api` | ASP.NET Core API, port 5678 |
 | Service | `shoppinglist-api-service` | ClusterIP routing to API pods |
-| Ingress | `shoppinglist-api-ingress` | Traefik ingress and TLS for `api.shopping-now.net` |
+| Ingress | `shoppinglist-api-ingress` | Traefik ingress, TLS for `api.shopping-now.net`, and HTTP-to-HTTPS redirect |
+| Middleware | `redirect-https` | Traefik scheme redirect used by the Ingress |
 | Deployment | `shoppinglist-api-postgres` | PostgreSQL 16 and persistent application data |
 | Deployment | `shoppinglist-api-redis` | Redis SignalR backplane |
 | Secret | `shoppinglist-api-secrets` | JWT signing key, database password, and SMTP password |

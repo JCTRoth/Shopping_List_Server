@@ -160,8 +160,16 @@ for deployment_name, deployment in deployments.items():
     else:
         fail(f"Deployment {deployment_name} pod labels match no Service selector")
 
-# Ingress -> Service.
+# Ingress -> Service and HTTPS redirect middleware.
+middleware_names = {name(doc) for _, doc in by_kind.get("Middleware", [])}
+if "redirect-https" not in middleware_names:
+    fail("missing Traefik Middleware redirect-https")
 for ingress_name, ingress in ingresses.items():
+    annotations = (ingress.get("metadata") or {}).get("annotations") or {}
+    middleware_refs = annotations.get("traefik.ingress.kubernetes.io/router.middlewares", "")
+    if "shoppinglist-api-redirect-https@kubernetescrd" not in middleware_refs:
+        fail(f"Ingress {ingress_name} does not use the HTTPS redirect middleware")
+
     for rule in ingress.get("spec", {}).get("rules", []):
         for path in rule.get("http", {}).get("paths", []):
             backend = (path.get("backend") or {}).get("service") or {}
