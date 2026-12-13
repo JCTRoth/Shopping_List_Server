@@ -331,7 +331,7 @@ flowchart LR
   all durable state is in PostgreSQL, so replicas can be added freely. Redis is required only to
   fan SignalR events out across replicas (see link:communication-overview.adoc#_scaling_signalr_across_replicas[Scaling SignalR]).
 * **Compose** (`docker-compose.yml`) runs PostgreSQL 16, Redis 7 (in-memory only), the API, and
-  Adminer; database/Redis/Adminer ports bind to loopback only.
+  Adminer; all host ports, including the API, bind to loopback by default (`API_BIND` overrides).
 * **Kubernetes** (`k8s/`) adds init containers that wait for PostgreSQL/Redis, a rolling update,
   HPA bounds of 1–5 replicas, and a Traefik ingress. `scripts/deploy.sh` builds/pushes the image
   and generates missing secrets.

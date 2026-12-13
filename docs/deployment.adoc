@@ -34,11 +34,14 @@ curl -i http://localhost:5678/users/test
 ----
 
 `API_PORT`, `DB_PORT`, `REDIS_PORT`, and `ADMINER_PORT` in `.env` change the published host ports;
-the containers always listen on their internal ports. When running the API from source, keep
-`DB_PORT` and `REDIS_PORT` aligned with `appsettings.Development.json`. The Compose stack contains
-PostgreSQL, Redis, the API, and Adminer. PostgreSQL and Redis ports are
-published on loopback only; Adminer is available at `http://localhost:8080`. Profile-picture bytes
-are stored in PostgreSQL, so no MinIO service or API volume is required.
+the containers always listen on their internal ports. `API_BIND` defaults to `127.0.0.1`, so the API
+is reachable only from the Docker host; reach it through a reverse proxy on that host or an SSH
+tunnel. Set `API_BIND=0.0.0.0` only when a remote proxy must connect and the port is firewalled.
+Set `USE_FORWARDED_HEADERS=True` only when that trusted proxy is in front. When running the API from
+source, keep `DB_PORT` and `REDIS_PORT` aligned with `appsettings.Development.json`. The Compose
+stack contains PostgreSQL, Redis, the API, and Adminer. All host ports, including the API, are
+published on loopback only by default; Adminer is available at `http://localhost:8080`.
+Profile-picture bytes are stored in PostgreSQL, so no MinIO service or API volume is required.
 
 === Local source debugging
 

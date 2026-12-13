@@ -157,17 +157,16 @@ curl -I http://localhost:5677/users/test
    docker compose up --build -d
    ```
 
-Test with:
+Test from the server itself (or through an SSH tunnel):
 ```
-curl -I http://<server-address>:5678/users/test
+curl -I http://127.0.0.1:5678/users/test
 ```
 
 `API_PORT` in `.env` changes the published API host port; the container always listens on 5678.
-Terminate TLS at a reverse proxy in front of the API. Note that unlike the loopback-only
-PostgreSQL/Redis/Adminer ports, the API port is published on all interfaces — firewall it or
-restrict it to your proxy if the server is reachable from the internet. Set
-`USE_FORWARDED_HEADERS=True` in `.env` only when such a trusted proxy is in front, so rate
-limiting uses the real client address.
+`API_BIND` defaults to `127.0.0.1`, so the API is reachable only from the Docker host; terminate
+TLS at a reverse proxy on that host. Set `API_BIND=0.0.0.0` only when a remote proxy must connect
+and the port is protected by a firewall. Set `USE_FORWARDED_HEADERS=True` in `.env` only when such
+a trusted proxy is in front, so rate limiting uses the real client address.
 
 === External Server without Docker
 

@@ -52,7 +52,10 @@ services:
       UseForwardedHeaders: ${USE_FORWARDED_HEADERS:-false}
       ConnectionStrings__Redis: "redis:6379,abortConnect=false"
     ports:
-      - "${API_PORT:-5678}:5678"
+      # Loopback by default: a reverse proxy on this host can reach the API,
+      # but direct clients cannot bypass the proxy and spoof forwarded headers.
+      # Set API_BIND=0.0.0.0 only behind a firewall for a remote proxy.
+      - "${API_BIND:-127.0.0.1}:${API_PORT:-5678}:5678"
     restart: unless-stopped
 
   adminer:
