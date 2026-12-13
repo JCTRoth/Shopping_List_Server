@@ -105,6 +105,15 @@
             "presentation": { "reveal": "always", "panel": "dedicated", "group": "test" }
         },
         {
+            // Full Docker Compose stack E2E, then full k3s namespace E2E.
+            "label": "e2e: all",
+            "type": "shell",
+            "command": "bash scripts/e2e-all.sh",
+            "options": { "cwd": "${workspaceFolder}" },
+            "problemMatcher": [],
+            "presentation": { "reveal": "always", "panel": "dedicated", "group": "test" }
+        },
+        {
             // Show pod, ingress, service, and certificate status.
             "label": "k3s: status",
             "type": "shell",

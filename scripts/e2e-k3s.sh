@@ -31,10 +31,24 @@ if ! command -v jq >/dev/null 2>&1; then
   echo "jq is required for the k3s end-to-end test" >&2
   exit 1
 fi
+K3S_STARTED_BY_TEST=0
+stop_k3s_if_started() {
+  if [ "$K3S_STARTED_BY_TEST" -eq 1 ] && [ -n "${E2E_K3S_STOP_CMD:-}" ]; then
+    bash -c "$E2E_K3S_STOP_CMD" >/dev/null 2>&1 || true
+  fi
+}
+trap stop_k3s_if_started EXIT
 if ! kubectl cluster-info >/dev/null 2>&1; then
-  echo "k3s is not reachable with KUBECONFIG=$KUBECONFIG" >&2
-  echo "Start the cluster or point KUBECONFIG at a running k3s cluster; this test does not stop a shared cluster." >&2
-  exit 1
+  if [ -n "${E2E_K3S_START_CMD:-}" ]; then
+    echo "▶ Starting k3s via E2E_K3S_START_CMD"
+    bash -c "$E2E_K3S_START_CMD"
+    K3S_STARTED_BY_TEST=1
+  fi
+  if ! kubectl cluster-info >/dev/null 2>&1; then
+    echo "k3s is not reachable with KUBECONFIG=$KUBECONFIG" >&2
+    echo "Start the cluster, set E2E_K3S_START_CMD for a dedicated test host, or point KUBECONFIG at a running k3s cluster." >&2
+    exit 1
+  fi
 fi
 
 NS="shoppinglist-e2e-$(date +%s)-$$"
@@ -78,6 +92,7 @@ cleanup() {
   if [ -n "$PROBE_NS" ]; then
     kubectl delete namespace "$PROBE_NS" --ignore-not-found --wait=true --timeout=120s >/dev/null 2>&1 || true
   fi
+  stop_k3s_if_started
   rm -rf "$TMP_DIR"
   exit "$rc"
 }

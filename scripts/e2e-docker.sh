@@ -16,18 +16,29 @@ if ! command -v docker >/dev/null 2>&1; then
   echo "Docker is required for the Docker end-to-end test" >&2
   exit 1
 fi
+DOCKER_STARTED_BY_TEST=0
+stop_docker_if_started() {
+  if [ "$DOCKER_STARTED_BY_TEST" -eq 1 ] && [ -n "${E2E_DOCKER_STOP_CMD:-}" ]; then
+    bash -c "$E2E_DOCKER_STOP_CMD" >/dev/null 2>&1 || true
+  fi
+}
+trap stop_docker_if_started EXIT
 if ! docker info >/dev/null 2>&1; then
-  echo "Docker daemon is not reachable; attempting to start it..."
-  if command -v systemctl >/dev/null 2>&1 \
+  if [ -n "${E2E_DOCKER_START_CMD:-}" ]; then
+    echo "▶ Starting Docker via E2E_DOCKER_START_CMD"
+    bash -c "$E2E_DOCKER_START_CMD"
+    DOCKER_STARTED_BY_TEST=1
+  elif command -v systemctl >/dev/null 2>&1 \
       && command -v sudo >/dev/null 2>&1 \
       && sudo -n systemctl start docker >/dev/null 2>&1; then
-    for _ in $(seq 1 30); do
-      docker info >/dev/null 2>&1 && break
-      sleep 1
-    done
+    DOCKER_STARTED_BY_TEST=1
   fi
+  for _ in $(seq 1 30); do
+    docker info >/dev/null 2>&1 && break
+    sleep 1
+  done
   if ! docker info >/dev/null 2>&1; then
-    echo "Docker daemon is not running; start it and rerun this test" >&2
+    echo "Docker daemon is not running; start it (or set E2E_DOCKER_START_CMD) and rerun this test" >&2
     exit 1
   fi
 fi
@@ -76,6 +87,7 @@ cleanup() {
     "${COMPOSE[@]}" logs --tail=120 db redis shoppinglistserver adminer >&2 || true
   fi
   "${COMPOSE[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
+  stop_docker_if_started
   rm -rf "$TMP_DIR"
   exit "$rc"
 }

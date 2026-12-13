@@ -150,6 +150,13 @@ bash scripts/e2e-k3s.sh
 The shared k3s daemon is not stopped. Ingress/TLS is validated with a server-side dry run instead of
 requesting a certificate for a temporary host.
 
+Run both high-level suites sequentially with:
+
+[source,bash]
+----
+bash scripts/e2e-all.sh
+----
+
 === Verify and troubleshoot
 
 [source,bash]
