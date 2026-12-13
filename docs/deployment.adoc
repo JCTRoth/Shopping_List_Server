@@ -30,7 +30,7 @@ cp .env.example .env
 # For a localhost stack the example values work as-is.
 # On a server, replace DB_PASSWORD and JWT_SECRET with strong values first.
 docker compose up --build -d
-curl -i http://localhost:5678/users/test
+curl -I http://localhost:5678/users/test
 ----
 
 `API_PORT`, `DB_PORT`, `REDIS_PORT`, and `ADMINER_PORT` in `.env` change the published host ports;
