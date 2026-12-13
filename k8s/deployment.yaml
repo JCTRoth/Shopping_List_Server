@@ -6,7 +6,8 @@ metadata:
   labels:
     app: shoppinglist-api
 spec:
-  replicas: 1
+  # Replica count is owned by the HorizontalPodAutoscaler; omitting replicas
+  # keeps a later manifest apply from resetting the HPA's current scale.
   strategy:
     type: RollingUpdate # lists and profile pictures live in PostgreSQL
   selector:

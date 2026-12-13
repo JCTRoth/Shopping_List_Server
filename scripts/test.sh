@@ -251,6 +251,8 @@ for hpa_name, hpa in hpas.items():
     target = hpa.get("spec", {}).get("scaleTargetRef", {}).get("name")
     if target not in deployments:
         fail(f"HPA {hpa_name} targets missing Deployment {target}")
+    elif "replicas" in (deployments[target].get("spec") or {}):
+        fail(f"Deployment {target} sets replicas while HPA {hpa_name} owns the scale")
 
 for pdb_name, pdb in pdbs.items():
     selector = pdb.get("spec", {}).get("selector") or {}
